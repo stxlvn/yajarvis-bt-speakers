@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -93,6 +93,8 @@ struct Settings {
 struct State {
     /// Колонки, которые надо возвращать. Пусто после «отключи колонку».
     targets: Vec<String>,
+    /// Последняя подключённая: её ждут на «подключи колонку» и после «отключи колонку».
+    last: String,
     group: bool,
     station: bool,
     /// Режим, который в последний раз пришёл из настроек. Голосовой действует, пока там не выберут другой.
@@ -144,6 +146,9 @@ struct App {
     /// Что-то поменялось, ждать очередной проверки не нужно.
     hurry: tokio::sync::Notify,
     busy: Arc<tokio::sync::Mutex<()>>,
+    /// Занято фоновым переподключением: просьбе человека оно уступает сразу.
+    background: AtomicBool,
+    give_way: tokio::sync::Notify,
 }
 
 /// Когда проснётся колонка, подключённая прямо сейчас.
@@ -263,13 +268,27 @@ impl App {
         pick(real, list, |d| d.title())
     }
 
+    /// Занять Bluetooth для просьбы человека. Две просьбы сразу не выполняем.
+    async fn take(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        if let Ok(guard) = self.busy.clone().try_lock_owned() {
+            return Ok(guard);
+        }
+        if self.background.load(Ordering::Relaxed) {
+            self.give_way.notify_one();
+            if let Ok(guard) = timeout(Duration::from_millis(500), self.busy.clone().lock_owned()).await {
+                return Ok(guard);
+            }
+        }
+        Err(BUSY.into())
+    }
+
     /// Выполнить долгую работу в фоне. Если она не уложилась в `wait`, вернуть `later`,
     /// а результат потом произнести: у ядра жёсткие таймауты на команды и инструменты.
     async fn run<F>(self: &Arc<Self>, wait: Duration, later: String, work: F) -> Result<String, String>
     where
         F: Future<Output = Result<String, String>> + Send + 'static,
     {
-        let guard = self.busy.clone().try_lock_owned().map_err(|_| BUSY)?;
+        let guard = self.take().await?;
         let (tx, rx) = oneshot::channel();
         let app = self.clone();
         tokio::spawn(async move {
@@ -298,6 +317,7 @@ impl App {
         self.remember(|s| {
             s.targets.retain(|m| play.group && *m != device.mac);
             s.targets.push(device.mac.clone());
+            s.last = device.mac.clone();
         });
         let list = if play.group { bt.active().await? } else { vec![device.clone()] };
         Ok(format!("Звук идёт на {}.", play.place(&list)))
@@ -361,8 +381,9 @@ impl App {
         }
         let known = Bt::open().await?.known().await?;
         let choice = if name.is_empty() {
-            let last = self.state().targets.first().cloned();
-            match (known.iter().find(|d| Some(&d.mac) == last.as_ref()), known.as_slice()) {
+            let state = self.state();
+            let last = state.targets.first().unwrap_or(&state.last);
+            match (known.iter().find(|d| d.mac == *last), known.as_slice()) {
                 (Some(d), _) | (None, [d]) => Pick::One(d.clone()),
                 (None, []) => return Err("Знакомых колонок пока нет. Включите на колонке режим сопряжения и скажите: найди колонки рядом.".into()),
                 _ => Pick::Many(known),
@@ -420,6 +441,12 @@ impl App {
                 Pick::None => return Err(format!("Колонка {name} не подключена. Сейчас играют: {}.", titles(&active))),
             };
             (active, rest) = active.into_iter().partition(|d| d.mac == device.mac);
+        } else if !name.is_empty() {
+            // Имя могли и расслышать неверно. Отказываем, только если названа другая знакомая колонка.
+            let known = Bt::open().await?.known().await?;
+            if matches!(self.choose(name, &known), Pick::One(other) if other.mac != active[0].mac) {
+                return Err(format!("Колонка {name} не подключена. Сейчас играет {}.", active[0].title()));
+            }
         }
         let (app, later) = (self.clone(), format!("Отключаю {}.", titles(&active)));
         let work = async move {
@@ -478,6 +505,8 @@ impl App {
             Some(Phrase::Model) => json!({"passthrough": true}),
             Some(Phrase::Search) => answer(self.search(Duration::ZERO).await),
             Some(Phrase::Status) => answer(self.status().await),
+            // Ни колонки, ни Spotify: к нам это не относится, пусть решает ассистент.
+            Some(Phrase::Music(_)) if !soloist::installed() && !self.alice_used() && !self.connected().await => Value::Null,
             Some(Phrase::Music(source)) => answer(self.choose_music(source).await),
             Some(Phrase::Play { group, station }) => {
                 let play = Play { group, station: station.unwrap_or(self.play().station) };
@@ -582,7 +611,10 @@ impl App {
                 if bt::mode() != Mode::Source {
                     return Ok(json!({"message": NEED_SOURCE}));
                 }
-                let Ok(_guard) = self.busy.try_lock() else { return Ok(json!({"message": BUSY})) };
+                let _guard = match self.take().await {
+                    Ok(guard) => guard,
+                    Err(e) => return Ok(json!({"message": e})),
+                };
                 let found = async { Bt::open().await?.discover(SCAN, |_| false).await }.await;
                 match found {
                     Err(e) => Ok(json!({"message": e})),
@@ -633,22 +665,31 @@ impl App {
                 continue;
             }
             let Ok(_guard) = self.busy.try_lock() else { continue };
+            self.background.store(true, Ordering::Relaxed);
             let attempt = async {
                 let bt = Bt::open().await?;
                 let playing = bt.outputs().await?;
                 if !state.group && !playing.is_empty() {
                     return Ok(());
                 }
+                // Колонку могли забыть в панели ядра. Остальных из группы это не касается.
+                let mut known = bt.known().await?;
+                known.retain(|d| state.targets.contains(&d.mac) && !playing.contains(&d.mac));
+                if known.is_empty() && state.targets.iter().any(|m| !playing.contains(m)) {
+                    return Err("колонка больше не сопряжена".into());
+                }
                 let mut result = Ok(());
-                let known = bt.known().await?;
-                for mac in state.targets.iter().filter(|m| !playing.contains(m)) {
-                    let device = known.iter().find(|d| d.mac == *mac).ok_or("колонка больше не сопряжена")?;
+                for device in &known {
                     result = result.and(bt.link(device).await);
                 }
                 result
             };
             // Выключенную колонку зовём всё реже: каждый вызов на секунды занимает общую с Wi-Fi антенну.
-            pause = if Result::<(), String>::is_ok(&attempt.await) { START } else { (pause * 2).min(300) };
+            pause = tokio::select! {
+                done = attempt => if Result::<(), String>::is_ok(&done) { START } else { (pause * 2).min(300) },
+                _ = self.give_way.notified() => START,
+            };
+            self.background.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -675,6 +716,7 @@ impl App {
                     Ok(_) => return,
                 }
             }
+            app.say(BUSY).await;
         });
     }
 
@@ -964,6 +1006,8 @@ async fn serve() -> std::io::Result<()> {
             version: AtomicU64::new(0),
             hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
+            background: AtomicBool::default(),
+            give_way: tokio::sync::Notify::new(),
         });
         app.choose_alice();
         app.choose_mode(&init.settings);

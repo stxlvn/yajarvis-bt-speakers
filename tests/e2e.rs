@@ -44,6 +44,8 @@ struct Fake {
     on: bool,
     /// Видна только во время поиска.
     hidden: bool,
+    /// Сколько раз пробовали подключить.
+    calls: u32,
     /// Сколько раз не ответит на вызов при сопряжении.
     deaf: u8,
     /// Ключ сохранён и переживёт отключение.
@@ -63,7 +65,7 @@ const MAIN_CONF: &str = "# главный файл ALSA\n";
 impl Fake {
     fn new(mac: &'static str, name: &'static str, uuid: &str, class: u32, paired: bool) -> Self {
         let uuids = if paired { vec![uuid.to_owned()] } else { vec![] };
-        Self { mac, name, uuids, class, paired, trusted: false, audio: false, on: true, hidden: !paired, deaf: 0, bonded: paired, forgetful: false, sequence: 0, volume: FULL }
+        Self { mac, name, uuids, class, paired, trusted: false, audio: false, on: true, hidden: !paired, calls: 0, deaf: 0, bonded: paired, forgetful: false, sequence: 0, volume: FULL }
     }
 }
 
@@ -232,6 +234,7 @@ impl Speaker {
     fn cancel_pairing(&self) {}
     fn connect(&self) -> zbus::fdo::Result<()> {
         self.edit(|d| {
+            d.calls += 1;
             let was = d.audio;
             d.audio = d.on && (d.paired || d.trusted);
             if d.audio && !was {
@@ -694,6 +697,88 @@ async fn plays_on_several_speakers() {
     assert_ne!(lab.alsa_conf(), STATION_CONF);
     lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
     assert_eq!(lab.alsa_conf(), STATION_CONF);
+}
+
+/// Выключение плагина в панели: ядро шлёт `shutdown`, а не `uninstall`, и ждёт ответа 600 мс.
+#[tokio::test]
+async fn turning_the_plugin_off_returns_the_station_sound() {
+    let lab = Lab::start(true).await;
+    if !may_mount() {
+        return;
+    }
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action": "mode", "mode": "speaker_and_station"})).await.contains("Станцию"));
+    assert_ne!(lab.alsa_conf(), STATION_CONF);
+    lab.plugin.call("shutdown", Value::Null, Duration::from_millis(600)).await.unwrap();
+    // Плагин ещё завершается: за это время подмена не должна вернуться.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(lab.alsa_conf(), STATION_CONF);
+    assert!(!lab.dir.join("outputs.json").exists());
+}
+
+/// Мелочи, на которых человек слышал неверный ответ.
+#[tokio::test]
+async fn small_requests_do_what_they_say() {
+    let lab = Lab::start(true).await;
+    // Ни колонки, ни Spotify: чужую просьбу не перехватываем и музыку Алисы не трогаем.
+    assert_eq!(lab.command("режим спотифай").await, Value::Null);
+    assert!(lab.asked.lock().unwrap().is_empty());
+
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    // Названа другая знакомая колонка: играющую не отключаем. Непонятное слово не мешает.
+    assert_eq!(lab.command("отключи колонку сони").await, "Колонка сони не подключена. Сейчас играет JBL Flip 5.");
+    assert_eq!(lab.playing(), [JBL]);
+    assert_eq!(lab.command("отключи колонку от станции").await, "Отключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Отключил JBL Flip 5. Звук снова на Станции.");
+    // Знакомых колонок две, но последняя известна и после отключения.
+    assert_eq!(lab.command("подключи колонку").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+}
+
+/// Плагин зовёт выключенную колонку, а человек просит другую: ждать конца попытки он не должен.
+#[tokio::test]
+async fn background_reconnect_gives_way_to_a_person() {
+    let lab = Lab::start(true).await;
+    lab.command("подключи колонку jbl flip 5").await;
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    let before = {
+        let mut world = lab.world.lock().unwrap();
+        (world[0].on, world[0].audio) = (false, false);
+        world[0].calls
+    };
+    let started = tokio::time::Instant::now();
+    while lab.world.lock().unwrap()[0].calls == before {
+        assert!(started.elapsed() < Duration::from_secs(45), "плагин не пробовал вернуть колонку");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lab.command("подключи колонку сони").await, "Подключаю SONY SRS-XB13.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку SONY SRS-XB13.");
+    assert_eq!(lab.playing(), [SONY]);
+}
+
+/// Одну колонку из группы забыли в панели ядра: остальные плагин всё равно возвращает.
+#[tokio::test]
+async fn a_forgotten_speaker_does_not_stop_the_rest_of_the_group() {
+    let lab = Lab::start(true).await;
+    if !may_mount() {
+        return;
+    }
+    assert_eq!(lab.command("режим группа колонок").await, "Включаю режим «Группа Bluetooth-колонок».");
+    assert_eq!(lab.heard().await, "Режим «Группа Bluetooth-колонок». Звук идёт на колонки JBL Flip 5, SONY SRS-XB13.");
+    assert_eq!(lab.target(), JBL, "первой в списке должна быть забытая");
+    {
+        let mut world = lab.world.lock().unwrap();
+        (world[0].audio, world[0].hidden) = (false, true);
+        world[1].audio = false;
+    }
+    let started = tokio::time::Instant::now();
+    while lab.playing() != [SONY] {
+        assert!(started.elapsed() < Duration::from_secs(45), "вторая колонка не вернулась");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn may_mount() -> bool {

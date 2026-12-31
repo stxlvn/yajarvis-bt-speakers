@@ -1,7 +1,7 @@
 {
   "id": "bt-speakers",
   "name": "Bluetooth-колонки",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Дополняет «Передачу»: Bluetooth-колонки голосом, несколько сразу или вместе со Станцией, громкость со Станции.",
   "homepage": "https://github.com/stxlvn/yajarvis-bt-speakers",
   "kind": "rust",
@@ -9,6 +9,7 @@
   "main": "bt-speakers",
   "api": 2,
   "category": "media",
+  "types": ["music"],
   "icon": "icon.svg",
   "provides": ["tools", "commands"],
   "permissions": ["tools", "commands", "say"],

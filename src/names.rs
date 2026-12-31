@@ -63,12 +63,30 @@ fn is_noun(word: &str) -> bool {
     word.starts_with("колонк")
 }
 
+/// «Не сейчас» или «не надо», как в ядре: такую просьбу разбирает модель.
+fn not_now(word: &str) -> bool {
+    const LATER: [&str; 18] = [
+        "не", "если", "когда", "после", "потом", "позже", "завтра", "час", "часа", "часов", "часик", "полчаса", "утра", "утром",
+        "вечера", "вечером", "ночи", "ночью",
+    ];
+    LATER.contains(&word) || word.starts_with("минут") || word.starts_with("секунд")
+}
+
 pub fn parse(text: &str) -> Option<Phrase> {
     let text = norm(text).replace("блю туз", "блютуз").replace("блю тус", "блютус").replace("вай фа", "вайфа").replace("wi fi", "wifi");
     let mut words: Vec<&str> = text.split(' ').filter(|w| *w != "пожалуйста").collect();
     while words.first().is_some_and(|w| ["джарвис", "jarvis", "эй", "слушай", "ну", "так", "давай", "а"].contains(w)) {
         words.remove(0);
     }
+    let phrase = recognize(&words)?;
+    if words.iter().any(|w| not_now(w)) {
+        // Ядра до 0.11.8 на «отключи блютуз колонку через час» сразу выключили бы весь Bluetooth.
+        return (words.iter().any(|w| is_bt(w)) && words.iter().any(|w| is_noun(w))).then_some(Phrase::Model);
+    }
+    Some(phrase)
+}
+
+fn recognize(words: &[&str]) -> Option<Phrase> {
     let (&verb, rest) = words.split_first()?;
     let bt = rest.iter().any(|w| is_bt(w));
     let noun = rest.iter().any(|w| is_noun(w));
@@ -80,7 +98,7 @@ pub fn parse(text: &str) -> Option<Phrase> {
         return None;
     }
     if (verb == "режим" || rest.first() == Some(&"режим")) && (noun || words.iter().any(|w| w.starts_with("групп"))) {
-        return play(&words);
+        return play(words);
     }
     if let Some(source) = music(verb, rest) {
         return Some(Phrase::Music(source));
@@ -334,6 +352,9 @@ mod tests {
             ("отключи звук на блютуз колонке", Some(Phrase::Model)),
             ("выключи звук на блютуз колонке", Some(Phrase::Model)),
             ("отключи блютуз колонку и включи свет", Some(Phrase::Model)),
+            ("отключи блютуз колонку через час", Some(Phrase::Model)),
+            ("отключи блютуз колонку, когда закончится песня", Some(Phrase::Model)),
+            ("подключи блютуз колонку JBL завтра утром", Some(Phrase::Model)),
             ("какая колонка подключена", Some(Phrase::Status)),
             ("к какой колонке ты подключен", Some(Phrase::Status)),
             ("подключи блютуз колонку и включи джаз", Some(Phrase::Model)),
@@ -377,6 +398,13 @@ mod tests {
             "режим ночной",
             "включи ночной режим на колонке",
             "отключи колонку и включи свет",
+            "отключи колонку через полчаса",
+            "отключи колонку минут через десять",
+            "подключи колонку сони в восемь вечера",
+            "верни звук на станцию, когда закончится песня",
+            "переключи музыку на Spotify через час",
+            "режим группа колонок после ужина",
+            "добавь колонку сони, а не джей би эл",
             "подключи колонку к вайфаю",
             "подключи колонку к wi-fi",
             "найди колонки",
