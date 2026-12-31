@@ -869,6 +869,12 @@ impl App {
 struct Speakers(Arc<App>);
 
 impl Plugin for Speakers {
+    fn stop(&self) {
+        // Выключение плагина в панели — это shutdown, а не uninstall. Без снятия подмены
+        // ядро продолжает играть в `tee`, а звук часто остаётся на динамике Станции.
+        alsa::disable_sync();
+    }
+
     fn tools(&self) -> Vec<Value> {
         vec![json!({
             "type": "function",

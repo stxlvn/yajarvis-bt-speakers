@@ -204,6 +204,33 @@ pub async fn disable() {
     }
 }
 
+/// Снять подмену сразу: ядро даёт плагину на `shutdown` около 600 мс.
+pub fn disable_sync() {
+    if let Some(conf) = find() {
+        umount_sync(&conf, || mounted(&conf));
+    }
+    let (station, main) = station_files();
+    umount_sync(&station, || stamped(&station));
+    umount_sync(&main, || stamped(&main));
+    let _ = fs::remove_file(ROUTE);
+}
+
+fn umount_sync(path: &Path, still: impl Fn() -> bool) {
+    for _ in 0..3 {
+        if !still() {
+            return;
+        }
+        let status = std::process::Command::new("umount")
+            .arg(path)
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            eprintln!("bt-speakers: раздача звука: не снялась {}", path.display());
+            return;
+        }
+    }
+}
+
 fn stamped(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|t| t.contains(STAMP))
 }
@@ -305,5 +332,10 @@ mod tests {
             assert!(render_station(MINI2, &mark(key, value), exe, "/x").is_none(), "{key} {value} {exe}");
         }
         assert!(render_station("pcm.other {}", &alice, "/a", "/x").is_none());
+    }
+
+    #[test]
+    fn shutdown_unmount_is_safe_when_nothing_is_mounted() {
+        disable_sync();
     }
 }
