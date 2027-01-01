@@ -155,8 +155,8 @@ struct App {
     native: Mutex<HashMap<String, u32>>,
     /// MAC с подтверждённым нативным AVRCP (SoftVolume=false).
     soft_only: Mutex<HashSet<String>>,
-    /// MAC, громкость которых только что выставили через панель.
-    pending: Mutex<HashSet<String>>,
+    /// MAC -> (целевой уровень, тиков рассинхрона после panel.set).
+    pending: Mutex<HashMap<String, (u8, u8)>>,
     /// Что-то поменялось, ждать очередной проверки не нужно.
     hurry: tokio::sync::Notify,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -991,19 +991,20 @@ impl App {
                         if info.percent != saved {
                             {
                                 let mut pending = self.pending.lock().unwrap();
-                                pending.insert(link.0.clone());
+                                pending.insert(link.0.clone(), (saved, 0));
                             }
                             let mut one = HashMap::new();
                             one.insert(link.0.clone(), saved);
                             let res = bt.set_volume_each(&one).await;
-                            {
-                                let mut pending = self.pending.lock().unwrap();
-                                pending.remove(&link.0);
-                            }
                             if let Err(e) = res {
                                 eprintln!("bt-speakers: громкость: {e}");
+                                let mut pending = self.pending.lock().unwrap();
+                                if pending.get(&link.0).map(|(t, _)| *t) == Some(saved) {
+                                    pending.remove(&link.0);
+                                }
                                 retry.insert(link.0.clone());
                             }
+                            // при успехе pending снимет follow-loop, когда увидит target
                         }
                     } else {
                         self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
@@ -1034,8 +1035,26 @@ impl App {
                     }
                 } else {
                     // Существующая колонка: внешние кнопки меняют фактическую громкость.
-                    let pending = self.pending.lock().unwrap().contains(&link.0);
-                    if !pending {
+                    let mut pending = self.pending.lock().unwrap();
+                    if let Some((target, seen)) = pending.get(&link.0).copied() {
+                        if info.percent == target {
+                            pending.remove(&link.0);
+                            // volumes уже содержит target (set_control/restore записал его)
+                        } else if seen < 3 {
+                            // Первые тики после set: snapshot мог быть взят до apply — игнорируем.
+                            pending.insert(link.0.clone(), (target, seen + 1));
+                        } else {
+                            // Повторный рассинхрон — считаем внешним изменением.
+                            pending.remove(&link.0);
+                            drop(pending);
+                            let prev = self.volumes.lock().unwrap().get(&link.0).copied();
+                            if prev != Some(info.percent) {
+                                self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        drop(pending);
                         let prev = self.volumes.lock().unwrap().get(&link.0).copied();
                         if prev != Some(info.percent) {
                             self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
@@ -1160,11 +1179,12 @@ impl App {
         let mut controls = Vec::new();
         if play.group {
             // Первая по MAC колонка из snapshot; иначе сохранённый уровень первой по MAC.
-            let value = links
+            let mut macs: Vec<String> = links.iter().map(|(m, _)| m.clone()).collect();
+            macs.sort();
+            let value = macs
                 .iter()
-                .filter_map(|(mac, _)| snap.iter().find(|p| p.mac == *mac).map(|p| p.percent))
-                .next()
-                .or_else(|| links.first().and_then(|(mac, _)| volumes.get(mac).copied()));
+                .find_map(|mac| snap.iter().find(|p| p.mac == *mac).map(|p| p.percent))
+                .or_else(|| macs.first().and_then(|mac| volumes.get(mac).copied()));
             if let Some(value) = value {
                 controls.push(json!({
                     "id": "group",
@@ -1234,7 +1254,7 @@ impl App {
         {
             let mut pending = self.pending.lock().unwrap();
             for mac in &targets {
-                pending.insert(mac.clone());
+                pending.insert(mac.clone(), (level, 0));
             }
         }
 
@@ -1260,12 +1280,14 @@ impl App {
                     eprintln!("bt-speakers: {VOLUMES}: {e}");
                 }
             }
-        }
-
-        {
+            // pending не снимаем: follow-loop снимет, когда увидит целевое значение,
+            // чтобы stale snapshot не перезаписал выбор (гонка pending/snapshot).
+        } else {
             let mut pending = self.pending.lock().unwrap();
             for mac in &targets {
-                pending.remove(mac);
+                if pending.get(mac).map(|(t, _)| *t) == Some(level) {
+                    pending.remove(mac);
+                }
             }
         }
 

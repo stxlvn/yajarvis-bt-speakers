@@ -1115,19 +1115,48 @@ async fn render_single_and_group_controls() {
     assert_eq!(controls[0]["step"], 5);
     assert_eq!(controls[0]["unit"], "%");
 
-    // switch to non-group mode (single speaker) -> per-MAC controls
+    // switch to non-group mode (single speaker) -> per-MAC control
     let text = lab.tool(json!({"action": "mode", "mode": "speaker"})).await;
     assert!(text.contains("Только Bluetooth-колонка"), "{text}");
     tokio::time::sleep(Duration::from_millis(800)).await;
     let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
     let controls = v["controls"].as_array().unwrap();
     assert_eq!(controls.len(), 1, "{v}");
-    // whichever single speaker remained is the one control
     let id = controls[0]["id"].as_str().unwrap();
     assert!(id == JBL || id == SONY, "{v}");
     assert_eq!(controls[0]["value"], 100);
     let label = controls[0]["label"].as_str().unwrap();
     assert!(label == "JBL Flip 5" || label == "SONY SRS-XB13", "{v}");
+}
+
+#[tokio::test]
+async fn render_two_controls_in_non_group_mode() {
+    let lab = Lab::start(true).await;
+    // connect JBL, then add SONY as a second PCM (2 links, non-group mode)
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    {
+        let mut world = lab.world.lock().unwrap();
+        let sony = &mut world[1];
+        sony.audio = true;
+        sony.sequence += 1;
+        sony.volume = FULL;
+    }
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
+    let controls = v["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 2, "{v}");
+    assert_eq!(controls[0]["id"], JBL);
+    assert_eq!(controls[0]["label"], "JBL Flip 5");
+    assert_eq!(controls[0]["value"], 100);
+    assert_eq!(controls[1]["id"], SONY);
+    assert_eq!(controls[1]["label"], "SONY SRS-XB13");
+    assert_eq!(controls[1]["value"], 100);
 }
 
 #[tokio::test]
@@ -1342,4 +1371,49 @@ async fn set_control_rejected_when_sync_on() {
         .await
         .unwrap_err();
     assert!(err.contains("Громкость синхронизируется"), "{err}");
+}
+
+#[tokio::test]
+async fn stale_snapshot_after_set_control_does_not_lose_target() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // Панель ставит 40%.
+    let res = lab.plugin
+        .call("panel.volume.set", json!({"id": JBL, "value": 40}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(res["controls"][0]["value"], 40);
+    wait_volumes_json(&lab.dir, json!({JBL: 40})).await;
+
+    // Имитируем stale snapshot на коротком окне: мир показывает 100%.
+    {
+        let mut world = lab.world.lock().unwrap();
+        world[0].volume = FULL;
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let vols = volumes_json(&lab.dir);
+    assert_eq!(vols[JBL], 40, "stale snapshot overwrote target: {vols}");
+
+    // Реальное значение стало целевым — pending снимается.
+    let level40 = ((40u16 * 127 + 50) / 100) as u8;
+    {
+        let mut world = lab.world.lock().unwrap();
+        world[0].volume = ((level40 as u16) << 8) | (level40 as u16);
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // После подтверждения target внешние изменения снова отслеживаются.
+    let level70 = ((70u16 * 127 + 50) / 100) as u8;
+    {
+        let mut world = lab.world.lock().unwrap();
+        world[0].volume = ((level70 as u16) << 8) | (level70 as u16);
+    }
+    wait_volumes_json(&lab.dir, json!({JBL: 70})).await;
 }
