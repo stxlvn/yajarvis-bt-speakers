@@ -18,6 +18,10 @@ use names::{Phrase, Pick, Source, pick};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs::{OpenOptions, Permissions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -72,6 +76,7 @@ impl Play {
 }
 
 /// Строка таблицы «Свои названия» в настройках.
+#[derive(Clone)]
 struct Named {
     phrase: String,
     /// Имя в Bluetooth или MAC.
@@ -79,13 +84,23 @@ struct Named {
     delay: u64,
 }
 
-#[derive(Default)]
+/// Строка таблицы «Своя громкость колонки» в настройках.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VolumeRow {
+    /// Имя в Bluetooth или MAC.
+    device: String,
+    volume: u8,
+}
+
+#[derive(Clone, Default)]
 struct Settings {
     auto_connect: bool,
     follow_volume: bool,
     alice_music: bool,
     station_delay: u64,
     names: Vec<Named>,
+    volume: u8,
+    volumes: Vec<VolumeRow>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -116,6 +131,7 @@ impl State {
 impl Settings {
     fn read(raw: &Map<String, Value>) -> Self {
         let names = raw.get("names").and_then(Value::as_array).into_iter().flatten();
+        let volumes = raw.get("volumes").and_then(Value::as_array).into_iter().flatten();
         Self {
             auto_connect: raw.get("auto_connect").and_then(Value::as_bool).unwrap_or(true),
             follow_volume: raw.get("follow_volume").and_then(Value::as_bool).unwrap_or(true),
@@ -129,7 +145,20 @@ impl Settings {
                 })
                 .filter(|row| !row.device.is_empty())
                 .collect(),
+            volume: raw.get("volume").and_then(Value::as_f64).unwrap_or(100.0).clamp(0.0, 100.0) as u8,
+            volumes: volumes
+                .map(|row| VolumeRow {
+                    device: row["device"].as_str().unwrap_or("").trim().to_owned(),
+                    volume: row["volume"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as u8,
+                })
+                .filter(|row| !row.device.is_empty())
+                .collect(),
         }
+    }
+
+    /// Настройки ручной громкости: только они меняют уровень колонок при выключенном следовании.
+    fn manual_changed(&self, next: &Settings) -> bool {
+        self.volume != next.volume || self.volumes != next.volumes
     }
 }
 
@@ -156,11 +185,27 @@ fn wakes_at() -> u64 {
     tee::unix_ms() + tee::SETTLE.as_millis() as u64
 }
 
+/// Записать целиком и только владельцу: читатель не увидит половину файла.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+/// Каталог данных плагина виден только владельцу.
+fn secure_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, Permissions::from_mode(0o700))
+}
+
 /// Записать целиком: читатель не увидит половину файла.
 fn save(path: &str, value: &Value) -> std::io::Result<()> {
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, value.to_string())?;
-    std::fs::rename(tmp, path)
+    write_private(Path::new(path), value.to_string().as_bytes())
 }
 
 /// Колонки для выбора в карточке плагина.
@@ -996,6 +1041,7 @@ fn main() -> std::io::Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn serve() -> std::io::Result<()> {
+    let _ = secure_dir(Path::new("."));
     process::serve_rpc(|init, host| {
         let app = Arc::new(App {
             host,
@@ -1017,4 +1063,78 @@ async fn serve() -> std::io::Result<()> {
         Ok(Box::new(Speakers(app)))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bt-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settings(value: Value) -> Settings {
+        Settings::read(value.as_object().unwrap())
+    }
+
+    #[test]
+    fn write_private_sets_0600_and_replaces_atomically() {
+        let dir = scratch("private");
+        let path = dir.join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dir.join("state.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_dir_sets_0700() {
+        let dir = scratch("dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_parse_volume_and_rows() {
+        assert_eq!(settings(json!({"volume": 150})).volume, 100);
+        assert_eq!(settings(json!({})).volume, 100);
+        let parsed = settings(json!({
+            "volume": 40,
+            "volumes": [
+                {"device": " JBL ", "volume": 20},
+                {"device": " ", "volume": 5},
+                {"device": "AA:BB:CC:DD:EE:01", "volume": 999},
+            ],
+        }));
+        assert_eq!(
+            parsed.volumes,
+            vec![
+                VolumeRow { device: "JBL".to_owned(), volume: 20 },
+                VolumeRow { device: "AA:BB:CC:DD:EE:01".to_owned(), volume: 100 },
+            ],
+        );
+    }
+
+    #[test]
+    fn manual_changed_detects_only_volume_or_rows() {
+        let base = settings(json!({}));
+        assert!(!base.manual_changed(&settings(json!({"follow_volume": false}))));
+        assert!(!base.manual_changed(&settings(json!({
+            "names": [{"phrase": "кухня", "device": "JBL Flip 5", "delay": 50}],
+        }))));
+        assert!(base.manual_changed(&settings(json!({"volume": 50}))));
+        let rows = settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 20}]}));
+        assert!(base.manual_changed(&rows));
+        assert!(!rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 20}]}))));
+        assert!(rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 25}]}))));
+    }
 }
