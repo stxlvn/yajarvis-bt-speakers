@@ -9,18 +9,32 @@
   "main": "bt-speakers",
   "api": 2,
   "category": "media",
-  "types": ["music"],
+  "types": [
+    "music"
+  ],
   "icon": "icon.svg",
-  "provides": ["tools", "commands"],
-  "permissions": ["tools", "commands", "say"],
-  "min_core": "0.11.6",
+  "provides": [
+    "tools",
+    "commands"
+  ],
+  "permissions": [
+    "tools",
+    "commands",
+    "say"
+  ],
+  "min_core": "0.12.0",
   "volume_controls": true,
   "settings": [
     {
       "key": "mode",
       "label": "Где играть",
       "type": "select",
-      "options": ["Только Bluetooth-колонка", "Станция и Bluetooth-колонка", "Группа Bluetooth-колонок", "Группа и Станция"],
+      "options": [
+        "Только Bluetooth-колонка",
+        "Станция и Bluetooth-колонка",
+        "Группа Bluetooth-колонок",
+        "Группа и Станция"
+      ],
       "default": "Только Bluetooth-колонка",
       "hint": "Меняется сразу, даже во время музыки. В группу войдут все знакомые колонки, которые сейчас включены."
     },
@@ -37,34 +51,6 @@
       "type": "bool",
       "default": true,
       "hint": "«Тише», «громче», кнопки и ползунок Станции меняют громкость всех колонок."
-    },
-    {
-      "key": "volume",
-      "label": "Громкость колонок",
-      "type": "range",
-      "min": 0,
-      "max": 100,
-      "step": 5,
-      "unit": "%",
-      "default": 100,
-      "hint": "Действует, когда выключена «Громкость как у Станции». Для группы это общая громкость всех колонок. Фактическая громкость может отличаться, если её меняли кнопками на колонке."
-    },
-    {
-      "key": "volumes",
-      "label": "Своя громкость колонки",
-      "type": "table",
-      "hint": "Своя громкость для отдельных колонок: имя как в кнопке «Мои колонки» или MAC-адрес. Действует вне группы; в группе строки не используются, там одна общая «Громкость колонок». Кнопки на колонке здесь не видны.",
-      "add_label": "Добавить колонку",
-      "item_label": "Колонка",
-      "max_items": 20,
-      "columns": [
-        { "key": "device", "label": "Колонка" },
-        { "key": "volume", "label": "Громкость" }
-      ],
-      "fields": [
-        { "key": "device", "label": "Имя в Bluetooth или MAC-адрес", "type": "text" },
-        { "key": "volume", "label": "Громкость", "type": "range", "min": 0, "max": 100, "step": 5, "unit": "%", "default": 100 }
-      ]
     },
     {
       "key": "auto_connect",
@@ -95,21 +81,59 @@
       "item_label": "Название",
       "max_items": 20,
       "columns": [
-        { "key": "phrase", "label": "Как называть" },
-        { "key": "device", "label": "Колонка" },
-        { "key": "delay", "label": "Сдвиг, мс" }
+        {
+          "key": "phrase",
+          "label": "Как называть"
+        },
+        {
+          "key": "device",
+          "label": "Колонка"
+        },
+        {
+          "key": "delay",
+          "label": "Сдвиг, мс"
+        }
       ],
       "fields": [
-        { "key": "phrase", "label": "Как называть голосом", "type": "text" },
-        { "key": "device", "label": "Имя в Bluetooth или MAC-адрес", "type": "text", "hint": "Как в кнопке «Мои колонки», например Ginzzu-204." },
-        { "key": "delay", "label": "Играть позже на, мс", "type": "number", "min": 0, "max": 600, "step": 10, "default": 0 }
+        {
+          "key": "phrase",
+          "label": "Как называть голосом",
+          "type": "text"
+        },
+        {
+          "key": "device",
+          "label": "Имя в Bluetooth или MAC-адрес",
+          "type": "text",
+          "hint": "Как в кнопке «Мои колонки», например Ginzzu-204."
+        },
+        {
+          "key": "delay",
+          "label": "Играть позже на, мс",
+          "type": "number",
+          "min": 0,
+          "max": 600,
+          "step": 10,
+          "default": 0
+        }
       ]
     }
   ],
   "actions": [
-    { "id": "connect", "label": "Подключить колонку" },
-    { "id": "speakers", "label": "Мои колонки" },
-    { "id": "status", "label": "Что сейчас играет" },
-    { "id": "disconnect", "label": "Вернуть звук на Станцию" }
+    {
+      "id": "connect",
+      "label": "Подключить колонку"
+    },
+    {
+      "id": "speakers",
+      "label": "Мои колонки"
+    },
+    {
+      "id": "status",
+      "label": "Что сейчас играет"
+    },
+    {
+      "id": "disconnect",
+      "label": "Вернуть звук на Станцию"
+    }
   ]
 }
