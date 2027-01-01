@@ -14,6 +14,7 @@
   "provides": ["tools", "commands"],
   "permissions": ["tools", "commands", "say"],
   "min_core": "0.11.6",
+  "volume_controls": true,
   "settings": [
     {
       "key": "mode",

@@ -17,7 +17,7 @@ use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
 use names::{Phrase, Pick, Source, pick};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{OpenOptions, Permissions},
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -31,6 +31,7 @@ use std::{
 use tokio::{sync::oneshot, time::timeout};
 
 const STATE: &str = "state.json";
+const VOLUMES: &str = "volumes.json";
 const SCAN: Duration = Duration::from_secs(11);
 /// Панель ждёт ответа 21 секунду.
 const PANEL: Duration = Duration::from_secs(18);
@@ -201,6 +202,16 @@ struct App {
     version: AtomicU64,
     /// Растёт, когда при выключенном следовании поменяли ручную громкость: её надо применить заново.
     manual: AtomicU64,
+    /// Последняя применённая громкость колонок (MAC -> percent). Источник истины для панели.
+    volumes: Mutex<HashMap<String, u8>>,
+    /// Последний виденный sequence PCM BlueALSA по MAC: смена = reconnect (B7).
+    #[allow(dead_code)] // используется в B7 (follow loop)
+    native: Mutex<HashMap<String, u32>>,
+    /// MAC с SoftVolume=false: ручные изменения не записываем (B7).
+    #[allow(dead_code)] // используется в B7 (follow loop)
+    soft_only: Mutex<HashSet<String>>,
+    /// MAC, громкость которых только что выставили через панель (B7).
+    pending: Mutex<HashSet<String>>,
     /// Что-то поменялось, ждать очередной проверки не нужно.
     hurry: tokio::sync::Notify,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -235,6 +246,55 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
 /// Записать целиком: читатель не увидит половину файла.
 fn save(path: &str, value: &Value) -> std::io::Result<()> {
     write_private(Path::new(path), value.to_string().as_bytes())
+}
+
+fn load_volumes() -> HashMap<String, u8> {
+    let raw = std::fs::read(VOLUMES).unwrap_or_default();
+    let parsed: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return HashMap::new(),
+    };
+    let Some(map) = parsed.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (k, v) in map {
+        let Some(mac) = bt::clean_mac(k) else { continue };
+        let Some(n) = v.as_f64() else { continue };
+        if !n.is_finite() {
+            continue;
+        }
+        out.insert(mac, n.round().clamp(0.0, 100.0) as u8);
+    }
+    out
+}
+
+fn save_volumes(volumes: &HashMap<String, u8>) -> std::io::Result<()> {
+    let mut keys: Vec<_> = volumes.keys().cloned().collect();
+    keys.sort();
+    let mut map = serde_json::Map::new();
+    for k in keys {
+        if let Some(v) = volumes.get(&k) {
+            map.insert(k, Value::from(*v as u64));
+        }
+    }
+    save(VOLUMES, &Value::Object(map))
+}
+
+fn mask_mac(mac: &str) -> String {
+    let parts: Vec<&str> = mac.rsplit(':').take(2).collect();
+    if parts.len() == 2 {
+        format!("…:{}:{}", parts[1], parts[0])
+    } else {
+        "…".into()
+    }
+}
+
+fn checked_level(v: f64) -> Option<u8> {
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.round().clamp(0.0, 100.0) as u8)
 }
 
 /// Колонки для выбора в карточке плагина.
@@ -1019,6 +1079,130 @@ impl App {
 
 struct Speakers(Arc<App>);
 
+impl App {
+    async fn render_controls(self: &Arc<Self>) -> Result<Value, String> {
+        let settings = self.settings.read().unwrap().clone();
+        let play = self.play();
+        let bt = Bt::open().await?;
+        let links = bt.links().await?;
+        if settings.follow_volume || links.is_empty() {
+            return Ok(json!({"controls": []}));
+        }
+        let mut snap = bt.snapshot().await?;
+        snap.sort_by(|a, b| a.mac.cmp(&b.mac));
+        let volumes = self.volumes.lock().unwrap().clone();
+        let mut controls = Vec::new();
+        if play.group {
+            let value = snap
+                .first()
+                .map(|p| p.percent)
+                .or_else(|| links.first().map(|(m, _)| m).and_then(|m| volumes.get(m).copied()));
+            if let Some(value) = value {
+                controls.push(json!({
+                    "id": "group",
+                    "label": "Громкость группы",
+                    "value": value,
+                    "min": 0,
+                    "max": 100,
+                    "step": 5,
+                    "unit": "%"
+                }));
+            }
+        } else {
+            let devices = bt.devices().await.unwrap_or_default();
+            let mut macs: Vec<String> = links.into_iter().map(|(m, _)| m).collect();
+            macs.sort();
+            for mac in macs {
+                let value = snap
+                    .iter()
+                    .find(|p| p.mac == mac)
+                    .map(|p| p.percent)
+                    .or_else(|| volumes.get(&mac).copied());
+                let Some(value) = value else { continue };
+                let name = devices
+                    .iter()
+                    .find(|d| d.mac == mac)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                let label = if name.is_empty() { mask_mac(&mac) } else { name };
+                controls.push(json!({
+                    "id": mac,
+                    "label": label,
+                    "value": value,
+                    "min": 0,
+                    "max": 100,
+                    "step": 5,
+                    "unit": "%"
+                }));
+            }
+        }
+        Ok(json!({"controls": controls}))
+    }
+
+    async fn set_control(self: &Arc<Self>, params: &Value) -> Result<Value, String> {
+        let id = params.get("id").and_then(Value::as_str).ok_or("Нужен id")?;
+        let value = params.get("value").and_then(Value::as_f64).ok_or("Нужно значение")?;
+        let level = checked_level(value).ok_or("Некорректное значение")?;
+
+        let play = self.play();
+        let bt = Bt::open().await?;
+        let links = bt.links().await?;
+        let targets: Vec<String> = if id == "group" && play.group {
+            if links.is_empty() {
+                return Err("Нет подключённых колонок".into());
+            }
+            links.into_iter().map(|(m, _)| m).collect()
+        } else {
+            let mac = bt::clean_mac(id).ok_or("Неизвестная колонка")?;
+            if !links.iter().any(|(m, _)| m == &mac) {
+                return Err("Колонка не подключена".into());
+            }
+            vec![mac]
+        };
+
+        {
+            let mut pending = self.pending.lock().unwrap();
+            for mac in &targets {
+                pending.insert(mac.clone());
+            }
+        }
+
+        let levels: HashMap<String, u8> = targets.iter().map(|m| (m.clone(), level)).collect();
+        let apply = match timeout(Duration::from_millis(1500), bt.set_volume_each(&levels)).await {
+            Ok(r) => r,
+            Err(_) => Err("Таймаут установки громкости".into()),
+        };
+
+        if apply.is_ok() {
+            let mut volumes = self.volumes.lock().unwrap();
+            let mut changed = false;
+            for mac in &targets {
+                if volumes.get(mac).copied() != Some(level) {
+                    volumes.insert(mac.clone(), level);
+                    changed = true;
+                }
+            }
+            let snapshot = if changed { Some(volumes.clone()) } else { None };
+            drop(volumes);
+            if let Some(snapshot) = snapshot {
+                if let Err(e) = save_volumes(&snapshot) {
+                    eprintln!("bt-speakers: {VOLUMES}: {e}");
+                }
+            }
+        }
+
+        {
+            let mut pending = self.pending.lock().unwrap();
+            for mac in &targets {
+                pending.remove(mac);
+            }
+        }
+
+        apply?;
+        self.render_controls().await
+    }
+}
+
 impl Plugin for Speakers {
     fn stop(&self) {
         // Выключение плагина в панели — это shutdown, а не uninstall. Без снятия подмены
@@ -1084,6 +1268,8 @@ impl Plugin for Speakers {
                 "tool" if params["name"] == "bluetooth_speaker" => app.tool(&params["arguments"]).await,
                 "tool" => Err("Нет такого инструмента".into()),
                 "panel.action" => app.panel(&params).await,
+                "panel.volume.render" => app.render_controls().await,
+                "panel.volume.set" => app.set_control(&params).await,
                 "uninstall" => {
                     app.release().await;
                     Ok(Value::Null)
@@ -1123,6 +1309,10 @@ async fn serve() -> std::io::Result<()> {
             alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
             manual: AtomicU64::new(0),
+            volumes: Mutex::new(load_volumes()),
+            native: Mutex::default(),
+            soft_only: Mutex::default(),
+            pending: Mutex::default(),
             hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
             background: AtomicBool::default(),
@@ -1267,5 +1457,40 @@ mod tests {
             manual_levels(&by_title, false, &links, &titles),
             HashMap::from([(jbl.clone(), 25), (sony.clone(), 40)]),
         );
+    }
+
+    #[test]
+    fn mask_mac_hides_full_address() {
+        assert_eq!(mask_mac("AA:BB:CC:DD:EE:01"), "…:EE:01");
+    }
+
+    #[test]
+    fn checked_level_clamps_and_rejects_nonfinite() {
+        assert_eq!(checked_level(150.0), Some(100));
+        assert_eq!(checked_level(-5.0), Some(0));
+        assert_eq!(checked_level(f64::NAN), None);
+        assert_eq!(checked_level(f64::INFINITY), None);
+        assert_eq!(checked_level(39.6), Some(40));
+    }
+
+    #[test]
+    fn load_volumes_ignores_corrupt_and_bad_keys() {
+        let dir = scratch("volumes");
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        std::fs::write(VOLUMES, "не json").unwrap();
+        assert_eq!(load_volumes(), HashMap::new());
+        std::fs::write(
+            VOLUMES,
+            r#"{"AA:BB:CC:DD:EE:01":40,"z":{"x":1},"BB:CC:DD:EE:FF:00":200}"#,
+        )
+        .unwrap();
+        let got = load_volumes();
+        assert_eq!(got.get("AA:BB:CC:DD:EE:01"), Some(&40));
+        assert_eq!(got.get("BB:CC:DD:EE:FF:00"), Some(&100));
+        assert!(!got.contains_key("z"));
+        assert_eq!(got.len(), 2);
+        std::env::set_current_dir(prev).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

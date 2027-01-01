@@ -193,6 +193,29 @@ fn volume_value(current: &Variant<'_>, percent: u8) -> Option<Variant<'static>> 
     }
 }
 
+/// Снимок PCM BlueALSA: то, что реально выставлено на выходе.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcmInfo {
+    pub mac: String,
+    pub sequence: u32,
+    pub percent: u8,
+    pub soft: bool,
+}
+
+/// Процент громкости из свойства BlueALSA `Volume`.
+/// `U16(n)` → старший байт; массив → первый байт; `percent = (level*100 + 63)/127`.
+pub fn read_percent(v: &Variant<'_>) -> Option<u8> {
+    let level = match v {
+        Variant::U16(n) => ((n >> 8) & 0xff) as u8,
+        Variant::Array(a) => match a.iter().next()? {
+            Variant::U8(b) => *b,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(((u16::from(level) * 100 + 63) / 127) as u8)
+}
+
 pub struct Bt(Connection);
 
 impl Bt {
@@ -293,14 +316,62 @@ impl Bt {
     }
 
     /// Своя громкость каждой колонке: ключ — MAC. Неизвестные MAC пропускаем.
+    /// Записи идут параллельно; общий дедлайн задаёт вызывающий.
     pub async fn set_volume_each(&self, levels: &HashMap<String, u8>) -> Result<(), String> {
+        let mut tasks = tokio::task::JoinSet::new();
         for pcm in self.pcms().await? {
             let Some(&percent) = levels.get(&pcm.mac) else { continue };
-            if let Some(value) = pcm.props.get("Volume").and_then(|v| volume_value(v, percent)) {
-                self.set(BLUEALSA, pcm.path.as_str(), PCM, "Volume", value).await?;
+            let Some(value) = pcm.props.get("Volume").and_then(|v| volume_value(v, percent)) else { continue };
+            let conn = self.0.clone();
+            let path = pcm.path.to_string();
+            tasks.spawn(async move {
+                Bt(conn).set(BLUEALSA, &path, PCM, "Volume", value).await
+            });
+        }
+        let mut first_err: Option<String> = None;
+        while let Some(res) = tasks.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                Ok(Err(_)) => {}
+                Err(e) if first_err.is_none() => first_err = Some(e.to_string()),
+                Err(_) => {}
             }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Снимок текущих PCM: MAC, Sequence, percent, soft (нет SoftVolume → soft=true).
+    /// PCM без читаемого Volume пропускаются.
+    pub async fn snapshot(&self) -> Result<Vec<PcmInfo>, String> {
+        let mut out = Vec::new();
+        for pcm in self.pcms().await? {
+            let Some(volume) = pcm.props.get("Volume") else { continue };
+            let Some(percent) = read_percent(volume) else { continue };
+            let sequence = match pcm.props.get("Sequence").map(|v| &**v) {
+                Some(Variant::U32(n)) => *n,
+                _ => 0,
+            };
+            let soft = !matches!(pcm.props.get("SoftVolume").map(|v| &**v), Some(Variant::Bool(false)));
+            out.push(PcmInfo { mac: pcm.mac, sequence, percent, soft });
+        }
+        Ok(out)
+    }
+
+    /// Включить/выключить программную громкость BlueALSA для PCM колонки.
+    #[allow(dead_code)] // используется в B7 (follow loop)
+    pub async fn set_soft_volume(&self, mac: &str, soft: bool) -> Result<(), String> {
+        for pcm in self.pcms().await? {
+            if pcm.mac == mac {
+                return self
+                    .set(BLUEALSA, pcm.path.as_str(), PCM, "SoftVolume", Variant::from(soft))
+                    .await;
+            }
+        }
+        Err("PCM не найден".into())
     }
 
     /// Поиск колонок. `enough` позволяет закончить раньше, когда нужная уже нашлась.
@@ -515,6 +586,26 @@ mod tests {
         // Новые версии хранят массив байтов.
         assert_eq!(volume_value(&Variant::from(vec![127u8, 127]), 100), Some(Variant::from(vec![127u8, 127])));
         assert_eq!(volume_value(&Variant::from(true), 50), None);
+    }
+
+    #[test]
+    fn read_percent_rounds_u16_and_array() {
+        assert_eq!(read_percent(&Variant::from(0x0000u16)), Some(0));
+        assert_eq!(read_percent(&Variant::from(0x4646u16)), Some(55));
+        assert_eq!(read_percent(&Variant::from(0x5A5Au16)), Some(71));
+        assert_eq!(read_percent(&Variant::from(0x7F7Fu16)), Some(100));
+        assert_eq!(read_percent(&Variant::from(vec![0u8, 0])), Some(0));
+        assert_eq!(read_percent(&Variant::from(Vec::<u8>::new())), None);
+        assert_eq!(read_percent(&Variant::from("nope")), None);
+    }
+
+    #[test]
+    fn percent_level_roundtrip() {
+        for p in [0u8, 25, 40, 55, 70, 90, 100] {
+            let level = ((u16::from(p) * 127 + 50) / 100) as u8;
+            let v = Variant::from(u16::from_be_bytes([level, level]));
+            assert_eq!(read_percent(&v), Some(p), "roundtrip for {p}");
+        }
     }
 
     #[test]
