@@ -162,6 +162,12 @@ impl Settings {
     }
 }
 
+/// Нужно ли применить ручную громкость после configure: только при выключенном следовании
+/// и только когда ручные настройки реально изменились (toggle true->false без изменений — нет).
+fn manual_bump(cur: &Settings, next: &Settings) -> bool {
+    !next.follow_volume && cur.manual_changed(next)
+}
+
 /// Какую громкость поставить каждой колонке из `links`: в группе всем одна общая, иначе своя строка.
 fn manual_levels(
     settings: &Settings,
@@ -1059,7 +1065,7 @@ impl Plugin for Speakers {
         let next = Settings::read(&settings);
         let bump = {
             let cur = self.0.settings.read().unwrap();
-            !cur.follow_volume && !next.follow_volume && cur.manual_changed(&next)
+            manual_bump(&cur, &next)
         };
         *self.0.settings.write().unwrap() = next;
         if bump {
@@ -1203,6 +1209,26 @@ mod tests {
         assert!(base.manual_changed(&rows));
         assert!(!rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 20}]}))));
         assert!(rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 25}]}))));
+    }
+
+    #[test]
+    fn manual_bump_only_when_follow_off_and_manual_changed() {
+        let base = settings(json!({}));
+        let follow_off = settings(json!({"follow_volume": false}));
+        let follow_off_volume = settings(json!({"follow_volume": false, "volume": 40}));
+        let follow_off_rows = settings(json!({"follow_volume": false, "volumes": [{"device": "JBL Flip 5", "volume": 35}]}));
+        let follow_on_volume = settings(json!({"follow_volume": true, "volume": 40}));
+
+        // true→false без смены volume/volumes = false
+        assert!(!manual_bump(&base, &follow_off));
+        // true→false + смена volume = true
+        assert!(manual_bump(&base, &follow_off_volume));
+        // false→false + смена volumes = true
+        assert!(manual_bump(&follow_off, &follow_off_rows));
+        // false→true + смена volume = false
+        assert!(!manual_bump(&follow_off, &follow_on_volume));
+        // без смены = false
+        assert!(!manual_bump(&follow_off, &follow_off));
     }
 
     #[test]
