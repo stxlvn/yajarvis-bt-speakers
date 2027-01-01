@@ -162,6 +162,27 @@ impl Settings {
     }
 }
 
+/// Какую громкость поставить каждой колонке из `links`: в группе всем одна общая, иначе своя строка.
+fn manual_levels(
+    settings: &Settings,
+    group: bool,
+    links: &[(String, u32)],
+    titles: &HashMap<String, String>,
+) -> HashMap<String, u8> {
+    links
+        .iter()
+        .map(|(mac, _)| {
+            if group {
+                return (mac.clone(), settings.volume);
+            }
+            let title = titles.get(mac).map(String::as_str).unwrap_or("");
+            let same = |r: &VolumeRow| bt::clean_mac(&r.device).map_or(r.device == title, |m| m == *mac);
+            let level = settings.volumes.iter().find(|r| same(r)).map_or(settings.volume, |r| r.volume);
+            (mac.clone(), level)
+        })
+        .collect()
+}
+
 struct App {
     host: process::HostLink,
     settings: RwLock<Settings>,
@@ -172,6 +193,8 @@ struct App {
     alice_failed: Mutex<bool>,
     /// Растёт при каждой перемене настроек или режима: пора пересчитать, куда раздавать звук.
     version: AtomicU64,
+    /// Растёт, когда при выключенном следовании поменяли ручную громкость: её надо применить заново.
+    manual: AtomicU64,
     /// Что-то поменялось, ждать очередной проверки не нужно.
     hurry: tokio::sync::Notify,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -791,6 +814,8 @@ impl App {
     async fn follow(self: Arc<Self>) {
         let mut link: Option<Bt> = None;
         let mut done: Option<(Vec<(String, u32)>, u8)> = None;
+        let mut applied: u64 = 0;
+        let mut manual_links: Vec<(String, u32)> = Vec::new();
         let mut shared = None;
         let mut hub: Option<std::process::Child> = None;
         let mut soloist = soloist::leaves_to_alice();
@@ -876,13 +901,46 @@ impl App {
                 *self.alice_failed.lock().unwrap() = moved.is_err();
                 shared = now;
             }
+            let settings = self.settings.read().unwrap().clone();
+            let follow = settings.follow_volume;
+            let generation = self.manual.load(Ordering::Relaxed);
+            if !follow {
+                done = None;
+                if links.is_empty() {
+                    manual_links.clear();
+                    continue;
+                }
+                let new_links: Vec<_> =
+                    links.iter().filter(|l| !manual_links.contains(l)).cloned().collect();
+                let need_all = generation != applied;
+                if !need_all && new_links.is_empty() {
+                    continue;
+                }
+                let titles: HashMap<String, String> = bt
+                    .devices()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.mac.clone(), d.title().to_owned()))
+                    .collect();
+                let target = if need_all { links.clone() } else { new_links };
+                let levels = manual_levels(&settings, self.play().group, &target, &titles);
+                if let Err(e) = bt.set_volume_each(&levels).await {
+                    eprintln!("bt-speakers: громкость: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                applied = generation;
+                manual_links = links;
+                continue;
+            }
+            applied = generation;
+            manual_links = links.clone();
             if links.is_empty() {
                 done = None;
                 continue;
             }
-            // Повтор выключен: возвращаем полную громкость, иначе колонка осталась бы тихой.
-            let follow = self.settings.read().unwrap().follow_volume;
-            let Some(level) = (if follow { volume::station().await } else { Some(100) }) else { continue };
+            let Some(level) = volume::station().await else { continue };
             let now = Some((links, level));
             if now == done {
                 continue;
@@ -998,7 +1056,15 @@ impl Plugin for Speakers {
     }
 
     fn configure(&self, settings: Map<String, Value>) {
-        *self.0.settings.write().unwrap() = Settings::read(&settings);
+        let next = Settings::read(&settings);
+        let bump = {
+            let cur = self.0.settings.read().unwrap();
+            !cur.follow_volume && !next.follow_volume && cur.manual_changed(&next)
+        };
+        *self.0.settings.write().unwrap() = next;
+        if bump {
+            self.0.manual.fetch_add(1, Ordering::Relaxed);
+        }
         self.0.version.fetch_add(1, Ordering::Relaxed);
         self.0.choose_alice();
         self.0.choose_mode(&settings);
@@ -1050,6 +1116,7 @@ async fn serve() -> std::io::Result<()> {
             waking: Mutex::default(),
             alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
+            manual: AtomicU64::new(0),
             hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
             background: AtomicBool::default(),
@@ -1136,5 +1203,43 @@ mod tests {
         assert!(base.manual_changed(&rows));
         assert!(!rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 20}]}))));
         assert!(rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 25}]}))));
+    }
+
+    #[test]
+    fn manual_levels_group_uses_volume_and_ignores_rows() {
+        let jbl = "AA:BB:CC:DD:EE:01".to_owned();
+        let sony = "AA:BB:CC:DD:EE:02".to_owned();
+        let s = settings(json!({"volume": 40, "volumes": [{"device": "JBL", "volume": 20}]}));
+        let links = vec![(jbl.clone(), 1), (sony.clone(), 2)];
+        let titles = HashMap::from([(jbl.clone(), "JBL".to_owned()), (sony.clone(), "SONY".to_owned())]);
+        let levels = manual_levels(&s, true, &links, &titles);
+        assert_eq!(levels, HashMap::from([(jbl, 40), (sony, 40)]));
+    }
+
+    #[test]
+    fn manual_levels_single_matches_mac_then_title_then_volume() {
+        let jbl = "AA:BB:CC:DD:EE:01".to_owned();
+        let sony = "AA:BB:CC:DD:EE:02".to_owned();
+        let links = vec![(jbl.clone(), 1), (sony.clone(), 2)];
+        let titles = HashMap::from([
+            (jbl.clone(), "JBL Flip 5".to_owned()),
+            (sony.clone(), "SONY".to_owned()),
+        ]);
+        let by_mac = settings(json!({
+            "volume": 40,
+            "volumes": [{"device": "AA:BB:CC:DD:EE:01", "volume": 20}],
+        }));
+        assert_eq!(
+            manual_levels(&by_mac, false, &links, &titles),
+            HashMap::from([(jbl.clone(), 20), (sony.clone(), 40)]),
+        );
+        let by_title = settings(json!({
+            "volume": 40,
+            "volumes": [{"device": "JBL Flip 5", "volume": 25}],
+        }));
+        assert_eq!(
+            manual_levels(&by_title, false, &links, &titles),
+            HashMap::from([(jbl.clone(), 25), (sony.clone(), 40)]),
+        );
     }
 }

@@ -292,6 +292,17 @@ impl Bt {
         Ok(())
     }
 
+    /// Своя громкость каждой колонке: ключ — MAC. Неизвестные MAC пропускаем.
+    pub async fn set_volume_each(&self, levels: &HashMap<String, u8>) -> Result<(), String> {
+        for pcm in self.pcms().await? {
+            let Some(&percent) = levels.get(&pcm.mac) else { continue };
+            if let Some(value) = pcm.props.get("Volume").and_then(|v| volume_value(v, percent)) {
+                self.set(BLUEALSA, pcm.path.as_str(), PCM, "Volume", value).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Поиск колонок. `enough` позволяет закончить раньше, когда нужная уже нашлась.
     pub async fn discover(&self, time: Duration, enough: impl Fn(&[Device]) -> bool) -> Result<Vec<Device>, String> {
         let adapter = self.adapter().await?;
