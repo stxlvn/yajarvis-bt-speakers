@@ -199,7 +199,6 @@ pub struct PcmInfo {
     pub mac: String,
     pub sequence: u32,
     pub percent: u8,
-    pub soft: bool,
 }
 
 /// Процент громкости из свойства BlueALSA `Volume`.
@@ -344,7 +343,7 @@ impl Bt {
         }
     }
 
-    /// Снимок текущих PCM: MAC, Sequence, percent, soft (нет SoftVolume → soft=true).
+    /// Снимок текущих PCM: MAC, Sequence, percent.
     /// PCM без читаемого Volume пропускаются.
     pub async fn snapshot(&self) -> Result<Vec<PcmInfo>, String> {
         let mut out = Vec::new();
@@ -355,23 +354,9 @@ impl Bt {
                 Some(Variant::U32(n)) => *n,
                 _ => 0,
             };
-            let soft = !matches!(pcm.props.get("SoftVolume").map(|v| &**v), Some(Variant::Bool(false)));
-            out.push(PcmInfo { mac: pcm.mac, sequence, percent, soft });
+            out.push(PcmInfo { mac: pcm.mac, sequence, percent });
         }
         Ok(out)
-    }
-
-    /// Включить/выключить программную громкость BlueALSA для PCM колонки.
-    #[allow(dead_code)] // используется в B7 (follow loop)
-    pub async fn set_soft_volume(&self, mac: &str, soft: bool) -> Result<(), String> {
-        for pcm in self.pcms().await? {
-            if pcm.mac == mac {
-                return self
-                    .set(BLUEALSA, pcm.path.as_str(), PCM, "SoftVolume", Variant::from(soft))
-                    .await;
-            }
-        }
-        Err("PCM не найден".into())
     }
 
     /// Поиск колонок. `enough` позволяет закончить раньше, когда нужная уже нашлась.

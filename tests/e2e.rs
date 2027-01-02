@@ -55,10 +55,6 @@ struct Fake {
     /// Номер подключения и громкость в BlueALSA: после каждого подключения снова полная.
     sequence: u32,
     volume: u16,
-    /// Программная громкость BlueALSA включена (SoftVolume).
-    soft: bool,
-    /// Колонка поддерживает AVRCP absolute volume.
-    avrcp: bool,
 }
 
 const FULL: u16 = 0x7f7f;
@@ -69,7 +65,7 @@ const MAIN_CONF: &str = "# главный файл ALSA\n";
 impl Fake {
     fn new(mac: &'static str, name: &'static str, uuid: &str, class: u32, paired: bool) -> Self {
         let uuids = if paired { vec![uuid.to_owned()] } else { vec![] };
-        Self { mac, name, uuids, class, paired, trusted: false, audio: false, on: true, hidden: !paired, calls: 0, deaf: 0, bonded: paired, forgetful: false, sequence: 0, volume: FULL, soft: true, avrcp: true }
+        Self { mac, name, uuids, class, paired, trusted: false, audio: false, on: true, hidden: !paired, calls: 0, deaf: 0, bonded: paired, forgetful: false, sequence: 0, volume: FULL }
     }
 }
 
@@ -123,7 +119,6 @@ impl AlsaObjects {
                 let props = HashMap::from([
                     ("Sequence".to_owned(), own(Variant::from(d.sequence))),
                     ("Volume".to_owned(), own(Variant::from(d.volume))),
-                    ("SoftVolume".to_owned(), own(Variant::from(d.soft))),
                 ]);
                 (path(&p), HashMap::from([("org.bluealsa.PCM1".to_owned(), props)]))
             })
@@ -141,19 +136,6 @@ impl Pcm {
     #[zbus(property)]
     fn set_volume(&self, value: u16) {
         self.0.lock().unwrap().iter_mut().find(|d| d.mac == self.1).unwrap().volume = value;
-    }
-    #[zbus(property)]
-    fn soft_volume(&self) -> bool {
-        let d = self.0.lock().unwrap().iter().find(|d| d.mac == self.1).unwrap().clone();
-        if d.avrcp { d.soft } else { true }
-    }
-    #[zbus(property)]
-    fn set_soft_volume(&self, value: bool) {
-        let mut world = self.0.lock().unwrap();
-        let d = world.iter_mut().find(|d| d.mac == self.1).unwrap();
-        if d.avrcp {
-            d.soft = value;
-        }
     }
 }
 
@@ -1068,15 +1050,6 @@ async fn wait_volumes_json(dir: &Path, want: Value) {
     panic!("volumes.json = {:?}, want {}", std::fs::read_to_string(dir.join("volumes.json")).ok(), want);
 }
 
-async fn wait_soft(world: &World, index: usize, want: bool) {
-    for _ in 0..40 {
-        if world.lock().unwrap()[index].soft == want {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("soft[{}] = {}, want {}", index, world.lock().unwrap()[index].soft, want);
-}
 
 #[tokio::test]
 async fn render_hides_controls_when_sync_on_or_no_links() {
@@ -1286,70 +1259,32 @@ async fn external_button_change_updates_volumes_json() {
 }
 
 #[tokio::test]
-async fn soft_volume_lifecycle_sync_toggle_and_stop() {
+async fn follow_toggle_does_not_change_volume() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
 
-    // follow=false -> SoftVolume=false
-    lab.plugin
-        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
-        .await
-        .unwrap();
-    wait_soft(&lab.world, 0, false).await;
-
-    // follow=true -> SoftVolume=true
-    lab.plugin
-        .call("configure", json!({"follow_volume": true, "auto_connect": false}), Duration::from_secs(5))
-        .await
-        .unwrap();
-    wait_soft(&lab.world, 0, true).await;
-
-    // true->false: volume must not change
+    // sync -> manual: громкость не должна прыгнуть
     station_volume(&lab.dir, 30);
     lab.sounds_at(0, 30).await;
     lab.plugin
         .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
         .await
         .unwrap();
-    wait_soft(&lab.world, 0, false).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let level30 = (30u16 * 127 + 50) / 100;
     assert_eq!(lab.world.lock().unwrap()[0].volume, level30 << 8 | level30);
 
-    // stop -> SoftVolume=true
-    lab.plugin.call("shutdown", Value::Null, Duration::from_millis(600)).await.unwrap();
-    wait_soft(&lab.world, 0, true).await;
-}
-
-#[tokio::test]
-async fn soft_volume_fallback_when_avrcp_unsupported() {
-    let lab = Lab::start(true).await;
-    // mark JBL as no-AVRCP before connect
-    lab.world.lock().unwrap()[0].avrcp = false;
-    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
-    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
-
+    // manual -> sync: громкость Станции применяется снова
     lab.plugin
-        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .call("configure", json!({"follow_volume": true, "auto_connect": false}), Duration::from_secs(5))
         .await
         .unwrap();
-    // give it a few ticks to detect fallback
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    // SoftVolume remains true (no AVRCP)
-    assert!(lab.world.lock().unwrap()[0].soft);
-
-    // set_volume still works via panel
-    let res = lab.plugin
-        .call("panel.volume.set", json!({"id": JBL, "value": 40}), Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(res["controls"][0]["value"], 40);
-    lab.sounds_at(0, 40).await;
+    lab.sounds_at(0, 30).await;
 }
 
 #[tokio::test]
-async fn release_restores_full_and_soft_true() {
+async fn release_restores_full_volume() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
@@ -1357,7 +1292,7 @@ async fn release_restores_full_and_soft_true() {
         .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
         .await
         .unwrap();
-    wait_soft(&lab.world, 0, false).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
     // set to 40% so we can observe restore to 100%
     lab.plugin
         .call("panel.volume.set", json!({"id": JBL, "value": 40}), Duration::from_secs(5))
@@ -1367,7 +1302,6 @@ async fn release_restores_full_and_soft_true() {
 
     lab.plugin.call("uninstall", Value::Null, Duration::from_secs(5)).await.unwrap();
     lab.sounds_at(0, 100).await;
-    wait_soft(&lab.world, 0, true).await;
 }
 
 #[tokio::test]

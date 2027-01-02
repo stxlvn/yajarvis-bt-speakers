@@ -154,10 +154,6 @@ struct App {
     version: AtomicU64,
     /// Последняя применённая громкость колонок (MAC -> percent). Источник истины для панели.
     volumes: Mutex<HashMap<String, u8>>,
-    /// Последний виденный sequence PCM BlueALSA по MAC: смена = reconnect.
-    native: Mutex<HashMap<String, u32>>,
-    /// MAC с подтверждённым нативным AVRCP (SoftVolume=false).
-    soft_only: Mutex<HashSet<String>>,
     /// MAC -> (целевой уровень, тиков рассинхрона после panel.set).
     pending: Mutex<HashMap<String, (u8, u8)>>,
     /// Что-то поменялось, ждать очередной проверки не нужно.
@@ -837,7 +833,6 @@ impl App {
         let mut done: Option<(Vec<(String, u32)>, u8, bool)> = None;
         let mut known: Vec<(String, u32)> = Vec::new();
         let mut was_follow: Option<bool> = None;
-        let mut soft_pending: HashMap<String, u8> = HashMap::new();
         let mut shared = None;
         let mut hub: Option<std::process::Child> = None;
         let mut soloist = soloist::leaves_to_alice();
@@ -928,20 +923,9 @@ impl App {
             let follow = settings.follow_volume;
             let first_tick = was_follow.is_none();
             let went_false = was_follow == Some(true) && !follow;
-            let went_true = was_follow == Some(false) && follow;
 
             if follow {
                 self.hold(None);
-                if went_true {
-                    let native_macs: Vec<String> = self.native.lock().unwrap().keys().cloned().collect();
-                    for mac in native_macs {
-                        let _ = bt.set_soft_volume(&mac, true).await;
-                    }
-                    self.native.lock().unwrap().clear();
-                    self.soft_only.lock().unwrap().clear();
-                    soft_pending.clear();
-                    done = None;
-                }
                 if links.is_empty() {
                     done = None;
                     known.clear();
@@ -963,9 +947,9 @@ impl App {
                 continue;
             }
 
-            // follow=false
+            // follow=false: меняем только Volume (BlueALSA PCM).
             if went_false {
-                // громкость не меняем; существующие links засеем фактическим значением ниже.
+                // Громкость не меняем; существующие links засеем фактическим значением ниже.
                 let before = done.take().map(|(_, level, _)| level);
                 let level = if before.is_some() { before } else { volume::station().await };
                 self.hold(level);
@@ -978,27 +962,8 @@ impl App {
             for link in &links {
                 let Some(info) = snap.iter().find(|p| p.mac == link.0) else { continue };
                 let is_new = first_tick || !known.contains(link);
-                let transition_existing = went_false && known.iter().any(|(m, _)| m == &link.0);
 
                 if is_new {
-                    // Новая/переподключённая колонка: пробуем нативный AVRCP.
-                    let ok = bt.set_soft_volume(&link.0, false).await.is_ok();
-                    if !ok {
-                        let _ = bt.set_soft_volume(&link.0, true).await;
-                        self.soft_only.lock().unwrap().insert(link.0.clone());
-                        self.native.lock().unwrap().remove(&link.0);
-                        soft_pending.remove(&link.0);
-                    } else {
-                        // Оптимистично считаем нативным; подтверждение/фоллбек ниже.
-                        self.soft_only.lock().unwrap().remove(&link.0);
-                        self.native.lock().unwrap().insert(link.0.clone(), link.1);
-                        if info.soft {
-                            soft_pending.insert(link.0.clone(), 0);
-                        } else {
-                            soft_pending.remove(&link.0);
-                        }
-                    }
-
                     let mut saved = self.volumes.lock().unwrap().get(&link.0).copied();
                     if saved.is_none()
                         && let Some(held) = self.state().held
@@ -1028,29 +993,6 @@ impl App {
                             // при успехе pending снимет follow-loop, когда увидит target
                         }
                     } else {
-                        self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
-                        changed = true;
-                    }
-                } else if transition_existing {
-                    // Переход sync->manual: включаем нативный AVRCP, но громкость не меняем.
-                    let ok = bt.set_soft_volume(&link.0, false).await.is_ok();
-                    if !ok {
-                        let _ = bt.set_soft_volume(&link.0, true).await;
-                        self.soft_only.lock().unwrap().insert(link.0.clone());
-                        self.native.lock().unwrap().remove(&link.0);
-                        soft_pending.remove(&link.0);
-                    } else {
-                        // Оптимистично считаем нативным; подтверждение/фоллбек ниже.
-                        self.soft_only.lock().unwrap().remove(&link.0);
-                        self.native.lock().unwrap().insert(link.0.clone(), link.1);
-                        if info.soft {
-                            soft_pending.insert(link.0.clone(), 0);
-                        } else {
-                            soft_pending.remove(&link.0);
-                        }
-                    }
-                    let prev = self.volumes.lock().unwrap().get(&link.0).copied();
-                    if prev != Some(info.percent) {
                         self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
                         changed = true;
                     }
@@ -1091,34 +1033,9 @@ impl App {
                 }
             }
 
-            // Подтверждение/фоллбек SoftVolume и учёт native.
-            let mut fallback = Vec::new();
-            for link in &links {
-                let Some(info) = snap.iter().find(|p| p.mac == link.0) else { continue };
-                if info.soft {
-                    if let Some(tries) = soft_pending.get_mut(&link.0) {
-                        *tries += 1;
-                        if *tries >= 2 {
-                            self.soft_only.lock().unwrap().insert(link.0.clone());
-                            self.native.lock().unwrap().remove(&link.0);
-                            soft_pending.remove(&link.0);
-                            fallback.push(link.0.clone());
-                        }
-                    }
-                } else {
-                    soft_pending.remove(&link.0);
-                    self.soft_only.lock().unwrap().remove(&link.0);
-                    self.native.lock().unwrap().insert(link.0.clone(), info.sequence);
-                }
-            }
-            for mac in fallback {
-                let _ = bt.set_soft_volume(&mac, true).await;
-            }
             // Убираем состояние пропавших колонок.
-            soft_pending.retain(|mac, _| links.iter().any(|(m, _)| m == mac));
             let linked: std::collections::HashSet<String> = links.iter().map(|(m, _)| m.clone()).collect();
-            self.native.lock().unwrap().retain(|mac, _| linked.contains(mac));
-            self.soft_only.lock().unwrap().retain(|mac| linked.contains(mac));
+            self.pending.lock().unwrap().retain(|mac, _| linked.contains(mac));
 
             known = links.into_iter().filter(|(m, _)| !retry.contains(m)).collect();
         }
@@ -1166,26 +1083,95 @@ impl App {
 
     /// Перед удалением плагина: вернуть Станции её настройку, а колонкам полную громкость.
     async fn release(&self) {
+        // Повтор громкости ещё идёт: сбросить режим и held до полной громкости.
+        {
+            let mut settings = self.settings.write().unwrap();
+            settings.alice_music = false;
+            settings.follow_volume = false;
+        }
         self.remember(|s| (s.group, s.station, s.held) = (false, false, None));
-        self.settings.write().unwrap().alice_music = false;
         self.remember(|s| s.alice = Some(false));
         alsa::disable_alice().await;
         let _ = std::fs::remove_file(alsa::ROUTE);
         alsa::disable().await;
-        self.settings.write().unwrap().follow_volume = false;
         if let Ok(bt) = Bt::open().await {
             let _ = bt.set_volume(100).await;
-            let native_macs: Vec<String> = self.native.lock().unwrap().keys().cloned().collect();
-            for mac in native_macs {
-                let _ = bt.set_soft_volume(&mac, true).await;
-            }
         }
     }
 }
 
 struct Speakers(Arc<App>);
 
+/// Строка legacy-настройки «Своя громкость колонки» (PR 4 / main 1.2.1).
+fn legacy_volume_rows(raw: &Map<String, Value>) -> Vec<(String, u8)> {
+    raw.get("volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let device = row["device"].as_str().unwrap_or("").trim().to_owned();
+            if device.is_empty() {
+                return None;
+            }
+            let volume = row["volume"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as u8;
+            Some((device, volume))
+        })
+        .collect()
+}
+
+/// Общая ручная громкость из legacy-настройки PR 4 (0..100), если она есть.
+fn legacy_volume(raw: &Map<String, Value>) -> Option<u8> {
+    raw.get("volume").and_then(Value::as_f64).map(|v| v.clamp(0.0, 100.0) as u8)
+}
+
+/// Возвращает (новый held, изменились ли volumes).
+fn migrate_legacy_values(
+    raw: &Map<String, Value>,
+    held: Option<u8>,
+    volumes: &mut HashMap<String, u8>,
+) -> (Option<u8>, bool) {
+    // 100 — значение по умолчанию/«не трогали» (UNTOUCHED в main 1.2.1): не навязываем.
+    let new_held = if held.is_none() {
+        legacy_volume(raw).filter(|v| *v != 100)
+    } else {
+        None
+    };
+    let mut changed = false;
+    for (device, level) in legacy_volume_rows(raw) {
+        let Some(mac) = bt::clean_mac(&device) else { continue };
+        if !volumes.contains_key(&mac) {
+            volumes.insert(mac, level);
+            changed = true;
+        }
+    }
+    (new_held, changed)
+}
+
 impl App {
+    /// Перенести legacy-настройки PR 4 (volume/volumes из plugins.json) в модель B.
+    /// Источник: core отдаёт сохранённые ключи в init.settings/configure даже без их объявления
+    /// в манифесте (settings_of копирует все сохранённые значения). Не затирает уже заданные
+    /// новые значения (volumes.json/held).
+    fn migrate_legacy_settings(&self, raw: &Map<String, Value>) {
+        let held = self.state().held;
+        let mut volumes = self.volumes.lock().unwrap();
+        let (new_held, changed) = migrate_legacy_values(raw, held, &mut volumes);
+        let snapshot = if changed { Some(volumes.clone()) } else { None };
+        drop(volumes);
+        if let Some(snapshot) = snapshot {
+            if let Err(e) = save_volumes(&snapshot) {
+                eprintln!("bt-speakers: {VOLUMES}: {e}");
+            }
+        }
+        if let Some(level) = new_held {
+            self.remember(|s| {
+                if s.held.is_none() {
+                    s.held = Some(level);
+                }
+            });
+        }
+    }
+
     async fn render_controls(self: &Arc<Self>) -> Result<Value, String> {
         let settings = self.settings.read().unwrap().clone();
         let play = self.play();
@@ -1317,43 +1303,11 @@ impl App {
     }
 }
 
-fn restore_soft_volume_blocking(app: Arc<App>) {
-    let macs: Vec<String> = app.native.lock().unwrap().keys().cloned().collect();
-    if macs.is_empty() {
-        return;
-    }
-    let handle = std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(rt) => rt,
-            Err(e) => {
-                eprintln!("bt-speakers: SoftVolume restore: {e}");
-                return;
-            }
-        };
-        rt.block_on(async move {
-            let bt = match Bt::open().await {
-                Ok(bt) => bt,
-                Err(e) => {
-                    eprintln!("bt-speakers: SoftVolume restore: {e}");
-                    return;
-                }
-            };
-            for mac in macs {
-                if let Err(e) = bt.set_soft_volume(&mac, true).await {
-                    eprintln!("bt-speakers: SoftVolume restore: {e}");
-                }
-            }
-        });
-    });
-    let _ = handle.join();
-}
-
 impl Plugin for Speakers {
     fn stop(&self) {
         // Выключение плагина в панели — это shutdown, а не uninstall. Без снятия подмены
         // ядро продолжает играть в `tee`, а звук часто остаётся на динамике Станции.
         alsa::disable_sync();
-        restore_soft_volume_blocking(self.0.clone());
     }
 
     fn tools(&self) -> Vec<Value> {
@@ -1392,6 +1346,7 @@ impl Plugin for Speakers {
     }
 
     fn configure(&self, settings: Map<String, Value>) {
+        self.0.migrate_legacy_settings(&settings);
         let next = Settings::read(&settings);
         *self.0.settings.write().unwrap() = next;
         self.0.version.fetch_add(1, Ordering::Relaxed);
@@ -1448,14 +1403,13 @@ async fn serve() -> std::io::Result<()> {
             alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
             volumes: Mutex::new(load_volumes()),
-            native: Mutex::default(),
-            soft_only: Mutex::default(),
             pending: Mutex::default(),
             hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
             background: AtomicBool::default(),
             give_way: tokio::sync::Notify::new(),
         });
+        app.migrate_legacy_settings(&init.settings);
         app.choose_alice();
         app.choose_mode(&init.settings);
         tokio::spawn(app.clone().keep());
@@ -1537,5 +1491,56 @@ mod tests {
         assert_eq!(got.len(), 2);
         std::env::set_current_dir(prev).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_volume_parsing_reads_pr4_settings() {
+        let raw = json!({
+            "volume": 35,
+            "volumes": [
+                {"device": "AA:BB:CC:DD:EE:01", "volume": 55},
+                {"device": "Кухня", "volume": 20},
+                {"device": "", "volume": 10}
+            ]
+        });
+        let map = raw.as_object().unwrap();
+        assert_eq!(legacy_volume(map), Some(35));
+        let rows = legacy_volume_rows(map);
+        assert_eq!(rows, vec![("AA:BB:CC:DD:EE:01".to_owned(), 55), ("Кухня".to_owned(), 20)]);
+    }
+
+    #[test]
+    fn migrate_legacy_settings_seeds_held_and_mac_volumes_without_clobber() {
+        let raw = json!({
+            "volume": 35,
+            "volumes": [
+                {"device": "AA:BB:CC:DD:EE:01", "volume": 55},
+                {"device": "BB:CC:DD:EE:FF:00", "volume": 20},
+                {"device": "Кухня", "volume": 10}
+            ]
+        });
+        let mut volumes = HashMap::from([("AA:BB:CC:DD:EE:01".to_owned(), 77u8)]);
+        let (new_held, changed) = migrate_legacy_values(raw.as_object().unwrap(), None, &mut volumes);
+        assert_eq!(new_held, Some(35));
+        assert!(changed);
+        assert_eq!(volumes.get("AA:BB:CC:DD:EE:01"), Some(&77)); // не затёрли
+        assert_eq!(volumes.get("BB:CC:DD:EE:FF:00"), Some(&20)); // мигрировали MAC
+        assert!(!volumes.contains_key("Кухня")); // имя без MAC не маппим
+
+        // Повторная миграция не затирает уже заданные значения.
+        let raw2 = json!({"volume": 90, "volumes": [{"device": "BB:CC:DD:EE:FF:00", "volume": 90}]});
+        let (new_held2, changed2) = migrate_legacy_values(raw2.as_object().unwrap(), Some(35), &mut volumes);
+        assert_eq!(new_held2, None);
+        assert!(!changed2);
+        assert_eq!(volumes.get("BB:CC:DD:EE:FF:00"), Some(&20));
+    }
+
+    #[test]
+    fn migrate_legacy_untouched_volume_100_does_not_force_held() {
+        let raw = json!({"volume": 100});
+        let mut volumes = HashMap::new();
+        let (new_held, changed) = migrate_legacy_values(raw.as_object().unwrap(), None, &mut volumes);
+        assert_eq!(new_held, None);
+        assert!(!changed);
     }
 }
