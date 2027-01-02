@@ -494,7 +494,8 @@ async fn works_like_on_the_station() {
     assert_eq!(lab.target(), JBL);
     assert!(lab.world.lock().unwrap()[0].trusted);
 
-    // Колонка повторяет громкость Станции, но свои кнопки колонки не перебивает.
+    // Колонка повторяет громкость Станции в смешанном режиме, но свои кнопки колонки не перебивает.
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
     station_volume(&lab.dir, 45);
     lab.sounds_at(0, 45).await;
     lab.world.lock().unwrap()[0].volume = 0x1010;
@@ -502,6 +503,7 @@ async fn works_like_on_the_station() {
     assert_eq!(lab.world.lock().unwrap()[0].volume, 0x1010);
     station_volume(&lab.dir, 30);
     lab.sounds_at(0, 30).await;
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker"})).await.contains("Только Bluetooth-колонка"));
 
     // Беззвучный режим — дело ядра, даже когда колонка подключена.
     assert_eq!(lab.command("отключи звук колонки").await, Value::Null);
@@ -560,6 +562,7 @@ async fn works_like_on_the_station() {
     assert_eq!(lab.command("переключись на колонку кухня").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
     // Повтор громкости выключили на ходу: громкость не меняется (не сбрасывается в 100%).
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
     station_volume(&lab.dir, 30);
     lab.sounds_at(0, 30).await;
     let mut off = names.clone();
@@ -576,6 +579,7 @@ async fn works_like_on_the_station() {
     on["follow_volume"] = json!(true);
     lab.plugin.call("configure", on, Duration::from_secs(5)).await.unwrap();
     lab.sounds_at(0, 30).await;
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker"})).await.contains("Только Bluetooth-колонка"));
 
     // Обрыв: колонка вернулась в сеть, плагин подключает её сам и молча.
     lab.world.lock().unwrap()[0].audio = false;
@@ -671,10 +675,12 @@ async fn plays_on_several_speakers() {
     // Новая колонка входит в группу, прежние не отключаются. Громкость у всех одна.
     assert!(lab.command("добавь колонку маршал").await.as_str().unwrap().starts_with("Ищу рядом"));
     assert_eq!(lab.heard().await, "Звук идёт на колонки JBL Flip 5, Marshall Emberton, SONY SRS-XB13.");
+    assert!(lab.tool(json!({"action":"mode","mode":"group_and_station"})).await.contains("и Станцию"));
     station_volume(&lab.dir, 40);
     for index in [0, 1, 2] {
         lab.sounds_at(index, 40).await;
     }
+    assert!(lab.tool(json!({"action":"mode","mode":"group"})).await.contains("Группа Bluetooth-колонок"));
     lab.shared(&[(JBL, 30), (SONY, 0), (MARSHALL, 0)]).await;
 
     // Убрать одну; остальные играют. Выпавшая возвращается сама.
@@ -985,8 +991,9 @@ async fn toggle_false_to_true_writes_station_level_even_if_same() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
 
-    // Станция 30, follow=true -> 30%
+    // Станция 30, follow=true -> 30% (sync активен только в смешанном режиме)
     station_volume(&lab.dir, 30);
     lab.sounds_at(0, 30).await;
 
@@ -1016,8 +1023,9 @@ async fn toggle_true_to_false_leaves_volume() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
 
-    // Станция 30, follow=true -> 30%
+    // Станция 30, follow=true -> 30% (sync активен только в смешанном режиме)
     station_volume(&lab.dir, 30);
     lab.sounds_at(0, 30).await;
 
@@ -1058,9 +1066,16 @@ async fn render_hides_controls_when_sync_on_or_no_links() {
     let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
     assert_eq!(v, json!({"controls": []}));
 
-    // connect a speaker, still follow=true
+    // connect a speaker, BT-only + follow=true => controls ARE shown (sync неактивен)
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
+    let controls = v["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 1, "BT-only+follow=true должен отдавать контролы: {v}");
+    assert_eq!(controls[0]["id"], JBL);
+
+    // mixed + follow=true => controls hidden (sync active)
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
     let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
     assert_eq!(v, json!({"controls": []}));
 }
@@ -1263,6 +1278,7 @@ async fn follow_toggle_does_not_change_volume() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
 
     // sync -> manual: громкость не должна прыгнуть
     station_volume(&lab.dir, 30);
@@ -1309,6 +1325,7 @@ async fn set_control_rejected_when_sync_on() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
     let err = lab.plugin
         .call("panel.volume.set", json!({"id": JBL, "value": 40}), Duration::from_secs(5))
         .await
@@ -1367,6 +1384,7 @@ async fn volume_after_sync_off_survives_a_reconnect() {
     let lab = Lab::start(true).await;
     assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
     station_volume(&lab.dir, 30);
     lab.sounds_at(0, 30).await;
     lab.plugin
@@ -1389,4 +1407,168 @@ async fn volume_after_sync_off_survives_a_reconnect() {
     lab.reconnect(1).await;
     lab.sounds_at(1, 60).await;
     lab.sounds_at(0, 30).await;
+}
+
+/// BT-only + follow_volume=true (default): Master не копируется, контролы доступны, set работает.
+#[tokio::test]
+async fn bt_only_ignores_station_volume_and_offers_controls() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+
+    // D3-сид дал 100% (station_volume по умолчанию 100). Меняем Master на 30 — BT не должен следовать.
+    station_volume(&lab.dir, 30);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let level30 = (30u16 * 127 + 50) / 100;
+    assert_ne!(
+        lab.world.lock().unwrap()[0].volume,
+        level30 << 8 | level30,
+        "BT-only: Master не должен копироваться в BT"
+    );
+
+    let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
+    let controls = v["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 1, "{v}");
+    assert_eq!(controls[0]["id"], JBL);
+
+    let res = lab.plugin
+        .call("panel.volume.set", json!({"id": JBL, "value": 40}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(res["controls"][0]["value"], 40);
+    lab.sounds_at(0, 40).await;
+    wait_volumes_json(&lab.dir, json!({JBL: 40})).await;
+}
+
+/// Свежий BT-only старт (held/volumes.json пусты): сидируем громкость BT от текущего Master один раз.
+#[tokio::test]
+async fn fresh_bt_only_seeds_held_from_station_once() {
+    let lab = Lab::start(true).await;
+    station_volume(&lab.dir, 45);
+
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    lab.sounds_at(0, 45).await;
+
+    // Дальше Master меняется — BT остаётся на 45 (независим).
+    station_volume(&lab.dir, 70);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let level45 = (45u16 * 127 + 50) / 100;
+    assert_eq!(
+        lab.world.lock().unwrap()[0].volume,
+        level45 << 8 | level45,
+        "после сида BT не должен следовать за Master"
+    );
+}
+
+/// Смешанный режим + follow_volume=true: sync как раньше.
+#[tokio::test]
+async fn mixed_sync_still_copies_master() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
+
+    let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
+    assert_eq!(v, json!({"controls": []}));
+    let err = lab.plugin
+        .call("panel.volume.set", json!({"id": JBL, "value": 40}), Duration::from_secs(5))
+        .await
+        .unwrap_err();
+    assert!(err.contains("Громкость синхронизируется"), "{err}");
+
+    station_volume(&lab.dir, 55);
+    lab.sounds_at(0, 55).await;
+}
+
+/// Смешанный режим + follow_volume=false: BT независим, Master не копируется.
+#[tokio::test]
+async fn mixed_manual_is_independent() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
+    let controls = v["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 1, "{v}");
+
+    lab.plugin
+        .call("panel.volume.set", json!({"id": JBL, "value": 35}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    lab.sounds_at(0, 35).await;
+    wait_volumes_json(&lab.dir, json!({JBL: 35})).await;
+
+    station_volume(&lab.dir, 80);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let level35 = (35u16 * 127 + 50) / 100;
+    assert_eq!(
+        lab.world.lock().unwrap()[0].volume,
+        level35 << 8 | level35,
+        "mixed+manual: Master не должен копироваться"
+    );
+}
+
+/// mixed(sync on) -> BT-only: громкость BT не прыгает, контролы появляются.
+#[tokio::test]
+async fn mode_switch_sync_to_bt_only_keeps_level() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
+
+    station_volume(&lab.dir, 60);
+    lab.sounds_at(0, 60).await;
+
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker"})).await.contains("Только Bluetooth-колонка"));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let level60 = (60u16 * 127 + 50) / 100;
+    assert_eq!(
+        lab.world.lock().unwrap()[0].volume,
+        level60 << 8 | level60,
+        "при переходе в BT-only громкость не должна прыгать"
+    );
+
+    let v = lab.plugin.call("panel.volume.render", json!({}), Duration::from_secs(5)).await.unwrap();
+    let controls = v["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 1, "{v}");
+    assert_eq!(controls[0]["id"], JBL);
+}
+
+/// BT-only manual (per-MAC сохранён) -> mixed+sync: Master побеждает, volumes.json сохраняется.
+#[tokio::test]
+async fn returning_to_mixed_sync_restores_master_and_keeps_volumes_json() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+
+    // BT-only manual: сохраняем per-MAC 35.
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    lab.plugin
+        .call("panel.volume.set", json!({"id": JBL, "value": 35}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    lab.sounds_at(0, 35).await;
+    wait_volumes_json(&lab.dir, json!({JBL: 35})).await;
+
+    // Возвращаемся в mixed+sync: Master (100 по умолчанию) должен победить.
+    lab.plugin
+        .call("configure", json!({"follow_volume": true, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(lab.tool(json!({"action":"mode","mode":"speaker_and_station"})).await.contains("Станцию"));
+    lab.sounds_at(0, 100).await;
+
+    // per-MAC значение в volumes.json осталось.
+    wait_volumes_json(&lab.dir, json!({JBL: 35})).await;
 }

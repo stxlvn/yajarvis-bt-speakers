@@ -961,7 +961,8 @@ impl App {
             }
 
             let settings = self.settings.read().unwrap().clone();
-            let follow = settings.follow_volume;
+            let play = self.play();
+            let follow = settings.follow_volume && play.station;
             let first_tick = was_follow.is_none();
             let went_false = was_follow == Some(true) && !follow;
 
@@ -1073,6 +1074,16 @@ impl App {
                             self.volumes.lock().unwrap().insert(link.0.clone(), held);
                             changed = true;
                             saved = Some(held);
+                        } else if settings.follow_volume && !play.station && self.state().held.is_none() {
+                            // D3: свежий старт в BT-only при follow_volume=true (sync желаема, но
+                            // неактивна) — один раз сидируем held громкостью Станции, чтобы BT
+                            // стартовал на привычном уровне; дальше громкость независима.
+                            if let Some(level) = volume::station().await {
+                                self.hold(Some(level));
+                                self.volumes.lock().unwrap().insert(link.0.clone(), level);
+                                changed = true;
+                                saved = Some(level);
+                            }
                         }
                     }
                     if let Some(saved) = saved {
@@ -1390,7 +1401,7 @@ impl App {
         let play = self.play();
         let bt = Bt::open().await?;
         let links = bt.links().await?;
-        if settings.follow_volume || links.is_empty() {
+        if (settings.follow_volume && play.station) || links.is_empty() {
             return Ok(json!({"controls": []}));
         }
         let mut snap = bt.snapshot().await?;
@@ -1448,8 +1459,9 @@ impl App {
     }
 
     async fn set_control(self: &Arc<Self>, params: &Value) -> Result<Value, String> {
-        if self.settings.read().unwrap().follow_volume {
-            return Err("Громкость синхронизируется со Станцией: выключите «Громкость как у Станции»".into());
+        let settings = self.settings.read().unwrap().clone();
+        if settings.follow_volume && self.play().station {
+            return Err("Громкость синхронизируется со Станцией: выключите «Громкость как у Станции» (в смешанном режиме)".into());
         }
         let id = params.get("id").and_then(Value::as_str).ok_or("Нужен id")?;
         let value = params.get("value").and_then(Value::as_f64).ok_or("Нужно значение")?;
