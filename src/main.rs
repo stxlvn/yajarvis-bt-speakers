@@ -108,6 +108,9 @@ struct State {
     /// То же для «Музыки Алисы»: что сказали голосом и что было тогда в настройках.
     alice: Option<bool>,
     alice_chosen: Option<bool>,
+    /// Громкость, с которой колонки играли, когда повтор за Станцией выключили. С неё начинает
+    /// колонка, для которой в volumes.json ещё нет своего уровня.
+    held: Option<u8>,
 }
 
 impl State {
@@ -274,6 +277,13 @@ impl App {
         self.hurry.notify_one();
         if let Err(e) = saved {
             eprintln!("bt-speakers: {STATE}: {e}");
+        }
+    }
+
+    /// Запомнить или забыть громкость, с которой колонки остались после выключения повтора.
+    fn hold(&self, level: Option<u8>) {
+        if self.state().held != level {
+            self.remember(|s| s.held = level);
         }
     }
 
@@ -921,6 +931,7 @@ impl App {
             let went_true = was_follow == Some(false) && follow;
 
             if follow {
+                self.hold(None);
                 if went_true {
                     let native_macs: Vec<String> = self.native.lock().unwrap().keys().cloned().collect();
                     for mac in native_macs {
@@ -954,8 +965,10 @@ impl App {
 
             // follow=false
             if went_false {
-                done = None;
                 // громкость не меняем; существующие links засеем фактическим значением ниже.
+                let before = done.take().map(|(_, level, _)| level);
+                let level = if before.is_some() { before } else { volume::station().await };
+                self.hold(level);
             }
             was_follow = Some(false);
 
@@ -986,7 +999,15 @@ impl App {
                         }
                     }
 
-                    let saved = self.volumes.lock().unwrap().get(&link.0).copied();
+                    let mut saved = self.volumes.lock().unwrap().get(&link.0).copied();
+                    if saved.is_none()
+                        && let Some(held) = self.state().held
+                    {
+                        // Своего уровня ещё нет: начинаем с громкости, которая была при выключении повтора.
+                        self.volumes.lock().unwrap().insert(link.0.clone(), held);
+                        changed = true;
+                        saved = Some(held);
+                    }
                     if let Some(saved) = saved {
                         if info.percent != saved {
                             {
@@ -1145,7 +1166,7 @@ impl App {
 
     /// Перед удалением плагина: вернуть Станции её настройку, а колонкам полную громкость.
     async fn release(&self) {
-        self.remember(|s| (s.group, s.station) = (false, false));
+        self.remember(|s| (s.group, s.station, s.held) = (false, false, None));
         self.settings.write().unwrap().alice_music = false;
         self.remember(|s| s.alice = Some(false));
         alsa::disable_alice().await;

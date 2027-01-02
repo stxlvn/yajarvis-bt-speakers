@@ -431,6 +431,15 @@ impl Lab {
         }
         panic!("громкость {:#x}, а нужно {percent}%", self.world.lock().unwrap()[index].volume);
     }
+    /// Колонка отключилась и вернулась: BlueALSA начинает с полной громкости.
+    async fn reconnect(&self, index: usize) {
+        self.world.lock().unwrap()[index].audio = false;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut world = self.world.lock().unwrap();
+        world[index].audio = true;
+        world[index].sequence += 1;
+        world[index].volume = FULL;
+    }
     fn target(&self) -> Value {
         serde_json::from_slice::<Value>(&std::fs::read(self.dir.join("state.json")).unwrap()).unwrap()["targets"][0].clone()
     }
@@ -1416,4 +1425,34 @@ async fn stale_snapshot_after_set_control_does_not_lose_target() {
         world[0].volume = ((level70 as u16) << 8) | (level70 as u16);
     }
     wait_volumes_json(&lab.dir, json!({JBL: 70})).await;
+}
+
+/// Повтор выключили на 30 %: колонка держит 30 % и после обрыва, а новая начинает с того же уровня.
+#[tokio::test]
+async fn volume_after_sync_off_survives_a_reconnect() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    lab.sounds_at(0, 30).await;
+    lab.reconnect(0).await;
+    lab.sounds_at(0, 30).await;
+    // Громкость Станции на колонки больше не действует.
+    station_volume(&lab.dir, 80);
+    lab.reconnect(1).await;
+    lab.sounds_at(1, 30).await;
+    wait_volumes_json(&lab.dir, json!({JBL: 30, SONY: 30})).await;
+
+    // Выбранное ползунком важнее уровня, оставшегося от Станции.
+    lab.plugin.call("panel.volume.set", json!({"id": SONY, "value": 60}), Duration::from_secs(5)).await.unwrap();
+    lab.sounds_at(1, 60).await;
+    lab.reconnect(1).await;
+    lab.sounds_at(1, 60).await;
+    lab.sounds_at(0, 30).await;
 }
