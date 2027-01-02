@@ -1008,21 +1008,50 @@ impl App {
                     let pairs: Vec<(String, String)> =
                         devices.into_iter().map(|d| (d.mac.clone(), d.name.clone())).collect();
                     let mut pending_names = self.legacy_name_volumes.lock().unwrap();
-                    let volumes_guard = self.volumes.lock().unwrap();
+                    let mut volumes_guard = self.volumes.lock().unwrap();
                     let (pending_changed, matched) =
                         resolve_legacy_name_rows(&mut pending_names, &volumes_guard, &pairs);
+                    let mut inserted: Vec<String> = Vec::new();
+                    for (_, mac, level) in &matched {
+                        if !volumes_guard.contains_key(mac) {
+                            volumes_guard.insert(mac.clone(), *level);
+                            inserted.push(mac.clone());
+                        }
+                    }
+                    let vol_snap = if !inserted.is_empty() { Some(volumes_guard.clone()) } else { None };
+                    let mut save_ok = true;
+                    if let Some(snap) = vol_snap {
+                        if let Err(e) = save_volumes(&snap) {
+                            eprintln!("bt-speakers: {VOLUMES}: {e}");
+                            // откат in-memory вставок, чтобы не удалить pending как "уже есть"
+                            for mac in &inserted {
+                                volumes_guard.remove(mac);
+                            }
+                            save_ok = false;
+                        }
+                    }
                     drop(volumes_guard);
-                    if pending_changed {
-                        let snap_names = pending_names.clone();
-                        drop(pending_names);
-                        if let Err(e) = save_legacy_name_volumes(&snap_names) {
+
+                    // Удаляем pending только после durable-save per-MAC (иначе потеряется миграция).
+                    let mut pending_removed = pending_changed;
+                    if save_ok && !matched.is_empty() {
+                        let keys: std::collections::HashSet<String> =
+                            matched.iter().map(|(k, _, _)| k.clone()).collect();
+                        pending_names.retain(|r| !keys.contains(&norm_name(&r.device)));
+                        pending_removed = true;
+                    }
+                    let pending_snap = if pending_removed { Some(pending_names.clone()) } else { None };
+                    drop(pending_names);
+                    if let Some(snap) = pending_snap {
+                        if let Err(e) = save_legacy_name_volumes(&snap) {
                             eprintln!("bt-speakers: {LEGACY_NAME_VOLUMES}: {e}");
                         }
-                    } else {
-                        drop(pending_names);
                     }
-                    for (mac, level) in matched {
-                        name_matched.insert(mac, level);
+                    // Применяем в текущем тике только то, что durable-записано.
+                    if save_ok {
+                        for (_, mac, level) in matched {
+                            name_matched.insert(mac, level);
+                        }
                     }
                 }
             }
@@ -1285,12 +1314,15 @@ fn merge_legacy_name_rows(pending: &mut Vec<LegacyNameVolume>, rows: Vec<LegacyN
 }
 
 /// Сопоставить pending name-based legacy строки с известными устройствами (без клоббера per-MAC).
-/// Возвращает (изменился ли pending, совпадения (MAC, level) для MAC без per-MAC значения).
+/// Строки с уже существующим per-MAC удаляются сразу. Строки без per-MAC НЕ удаляются:
+/// вызывающий должен durable-записать volumes.json и только потом удалить их (иначе миграция
+/// потеряется для known-but-not-linked устройства).
+/// Возвращает (pending изменился, совпадения (имя-ключ, MAC, level) для MAC без per-MAC).
 fn resolve_legacy_name_rows(
     pending: &mut Vec<LegacyNameVolume>,
     volumes: &HashMap<String, u8>,
     devices: &[(String, String)],
-) -> (bool, Vec<(String, u8)>) {
+) -> (bool, Vec<(String, String, u8)>) {
     let mut changed = false;
     let mut apply = Vec::new();
     let mut i = 0;
@@ -1301,12 +1333,14 @@ fn resolve_legacy_name_rows(
             !n.is_empty() && n == key
         });
         if let Some((mac, _)) = matched {
-            let row = pending.remove(i);
-            changed = true;
-            if !volumes.contains_key(mac) {
-                apply.push((mac.clone(), row.volume));
+            if volumes.contains_key(mac) {
+                pending.remove(i); // per-MAC уже есть — безопасно удалить (no-clobber)
+                changed = true;
+                continue;
             }
-            // если per-MAC уже есть — строка просто удаляется (не клобберим)
+            // no-per-MAC: не удаляем pending до durable-save volumes.json
+            apply.push((key, mac.clone(), pending[i].volume));
+            i += 1;
             continue;
         }
         i += 1;
@@ -1740,17 +1774,60 @@ mod tests {
             ("AA:BB:CC:DD:EE:03".to_owned(), "Гостиная".to_owned()),
         ];
         let (pending_changed, matched) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
-        assert!(pending_changed);
-        // Кухня -> EE:01 (нет per-MAC) => матч; Спальня -> EE:02 (есть per-MAC) => удалить pending, но не применять.
-        assert_eq!(matched, vec![("AA:BB:CC:DD:EE:01".to_owned(), 25)]);
+        assert!(pending_changed); // Спальня (per-MAC уже есть) удалена
+        // Кухня -> EE:01 (нет per-MAC) => матч; pending строка НЕ удаляется до durable-save.
+        assert_eq!(matched, vec![("кухня".to_owned(), "AA:BB:CC:DD:EE:01".to_owned(), 25)]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(norm_name(&pending[0].device), "кухня");
+
+        // имитация durable-save: записали volumes и удалили pending
+        let mut volumes2 = volumes.clone();
+        for (_, mac, level) in &matched {
+            volumes2.insert(mac.clone(), *level);
+        }
+        let keys: std::collections::HashSet<String> = matched.iter().map(|(k, _, _)| k.clone()).collect();
+        pending.retain(|r| !keys.contains(&norm_name(&r.device)));
         assert!(pending.is_empty());
-        // volumes не менялся этой функцией (применение делает вызывающий)
-        assert_eq!(volumes.get("AA:BB:CC:DD:EE:02"), Some(&77));
+        assert_eq!(volumes2.get("AA:BB:CC:DD:EE:01"), Some(&25));
+        assert_eq!(volumes2.get("AA:BB:CC:DD:EE:02"), Some(&77)); // no-clobber
 
         // повторно — нечего матчить
-        let (pending_changed2, matched2) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
+        let (pending_changed2, matched2) = resolve_legacy_name_rows(&mut pending, &volumes2, &devices);
         assert!(!pending_changed2);
         assert!(matched2.is_empty());
+    }
+
+    #[test]
+    fn legacy_name_rows_known_but_not_linked_persists_volume_and_clears_pending() {
+        // Устройство известно (есть в devices/имя), но не подключено (links не участвуют в resolve).
+        let dir = scratch("legacy-name-durable");
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        save(VOLUMES, &json!({})).unwrap();
+        save_legacy_name_volumes(&[LegacyNameVolume { device: "Кухня".to_owned(), volume: 30 }]).unwrap();
+
+        let mut pending = load_legacy_name_volumes();
+        let mut volumes = load_volumes();
+        let devices = vec![("AA:BB:CC:DD:EE:01".to_owned(), "Кухня".to_owned())];
+        let (_pending_changed, matched) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
+        assert_eq!(matched.len(), 1);
+        // durable save (как в follow): сначала volumes.json, потом pending
+        for (_, mac, level) in &matched {
+            volumes.insert(mac.clone(), *level);
+        }
+        save_volumes(&volumes).unwrap();
+        let keys: std::collections::HashSet<String> = matched.iter().map(|(k, _, _)| k.clone()).collect();
+        pending.retain(|r| !keys.contains(&norm_name(&r.device)));
+        save_legacy_name_volumes(&pending).unwrap();
+
+        // "рестарт": читаем с диска — per-MAC есть, pending пуст.
+        let volumes2 = load_volumes();
+        let pending2 = load_legacy_name_volumes();
+        assert_eq!(volumes2.get("AA:BB:CC:DD:EE:01"), Some(&30));
+        assert!(pending2.is_empty());
+
+        std::env::set_current_dir(prev).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
