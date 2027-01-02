@@ -1074,10 +1074,11 @@ impl App {
                             self.volumes.lock().unwrap().insert(link.0.clone(), held);
                             changed = true;
                             saved = Some(held);
-                        } else if settings.follow_volume && !play.station && self.state().held.is_none() {
+                        } else if settings.follow_volume && !play.station {
                             // D3: свежий старт в BT-only при follow_volume=true (sync желаема, но
                             // неактивна) — один раз сидируем held громкостью Станции, чтобы BT
                             // стартовал на привычном уровне; дальше громкость независима.
+                            // (held здесь None: ветка Some(held) выше уже бы сработала.)
                             if let Some(level) = volume::station().await {
                                 self.hold(Some(level));
                                 self.volumes.lock().unwrap().insert(link.0.clone(), level);
@@ -1651,11 +1652,28 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("bt-settings-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Сериализует тесты, которые меняют process-global cwd (load_volumes читает относительный путь).
+    fn with_cwd<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> T {
+        let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _restore = Restore(prev);
+        f()
     }
 
     fn settings(value: Value) -> Settings {
@@ -1701,21 +1719,20 @@ mod tests {
     #[test]
     fn load_volumes_ignores_corrupt_and_bad_keys() {
         let dir = scratch("volumes");
-        let prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        std::fs::write(VOLUMES, "не json").unwrap();
-        assert_eq!(load_volumes(), HashMap::new());
-        std::fs::write(
-            VOLUMES,
-            r#"{"AA:BB:CC:DD:EE:01":40,"z":{"x":1},"BB:CC:DD:EE:FF:00":200}"#,
-        )
-        .unwrap();
-        let got = load_volumes();
-        assert_eq!(got.get("AA:BB:CC:DD:EE:01"), Some(&40));
-        assert_eq!(got.get("BB:CC:DD:EE:FF:00"), Some(&100));
-        assert!(!got.contains_key("z"));
-        assert_eq!(got.len(), 2);
-        std::env::set_current_dir(prev).unwrap();
+        with_cwd(&dir, || {
+            std::fs::write(VOLUMES, "не json").unwrap();
+            assert_eq!(load_volumes(), HashMap::new());
+            std::fs::write(
+                VOLUMES,
+                r#"{"AA:BB:CC:DD:EE:01":40,"z":{"x":1},"BB:CC:DD:EE:FF:00":200}"#,
+            )
+            .unwrap();
+            let got = load_volumes();
+            assert_eq!(got.get("AA:BB:CC:DD:EE:01"), Some(&40));
+            assert_eq!(got.get("BB:CC:DD:EE:FF:00"), Some(&100));
+            assert!(!got.contains_key("z"));
+            assert_eq!(got.len(), 2);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1813,32 +1830,30 @@ mod tests {
     fn legacy_name_rows_known_but_not_linked_persists_volume_and_clears_pending() {
         // Устройство известно (есть в devices/имя), но не подключено (links не участвуют в resolve).
         let dir = scratch("legacy-name-durable");
-        let prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        save(VOLUMES, &json!({})).unwrap();
-        save_legacy_name_volumes(&[LegacyNameVolume { device: "Кухня".to_owned(), volume: 30 }]).unwrap();
+        with_cwd(&dir, || {
+            save(VOLUMES, &json!({})).unwrap();
+            save_legacy_name_volumes(&[LegacyNameVolume { device: "Кухня".to_owned(), volume: 30 }]).unwrap();
 
-        let mut pending = load_legacy_name_volumes();
-        let mut volumes = load_volumes();
-        let devices = vec![("AA:BB:CC:DD:EE:01".to_owned(), "Кухня".to_owned())];
-        let (_pending_changed, matched) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
-        assert_eq!(matched.len(), 1);
-        // durable save (как в follow): сначала volumes.json, потом pending
-        for (_, mac, level) in &matched {
-            volumes.insert(mac.clone(), *level);
-        }
-        save_volumes(&volumes).unwrap();
-        let keys: std::collections::HashSet<String> = matched.iter().map(|(k, _, _)| k.clone()).collect();
-        pending.retain(|r| !keys.contains(&norm_name(&r.device)));
-        save_legacy_name_volumes(&pending).unwrap();
+            let mut pending = load_legacy_name_volumes();
+            let mut volumes = load_volumes();
+            let devices = vec![("AA:BB:CC:DD:EE:01".to_owned(), "Кухня".to_owned())];
+            let (_pending_changed, matched) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
+            assert_eq!(matched.len(), 1);
+            // durable save (как в follow): сначала volumes.json, потом pending
+            for (_, mac, level) in &matched {
+                volumes.insert(mac.clone(), *level);
+            }
+            save_volumes(&volumes).unwrap();
+            let keys: std::collections::HashSet<String> = matched.iter().map(|(k, _, _)| k.clone()).collect();
+            pending.retain(|r| !keys.contains(&norm_name(&r.device)));
+            save_legacy_name_volumes(&pending).unwrap();
 
-        // "рестарт": читаем с диска — per-MAC есть, pending пуст.
-        let volumes2 = load_volumes();
-        let pending2 = load_legacy_name_volumes();
-        assert_eq!(volumes2.get("AA:BB:CC:DD:EE:01"), Some(&30));
-        assert!(pending2.is_empty());
-
-        std::env::set_current_dir(prev).unwrap();
+            // "рестарт": читаем с диска — per-MAC есть, pending пуст.
+            let volumes2 = load_volumes();
+            let pending2 = load_legacy_name_volumes();
+            assert_eq!(volumes2.get("AA:BB:CC:DD:EE:01"), Some(&30));
+            assert!(pending2.is_empty());
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
