@@ -92,6 +92,10 @@ struct VolumeRow {
     volume: u8,
 }
 
+/// Ползунок «Громкость колонок», который не трогали: панель присылает всю форму, поэтому
+/// отличить его от выбранных 100 % нельзя.
+const UNTOUCHED: u8 = 100;
+
 #[derive(Clone, Default)]
 struct Settings {
     auto_connect: bool,
@@ -117,6 +121,9 @@ struct State {
     /// То же для «Музыки Алисы»: что сказали голосом и что было тогда в настройках.
     alice: Option<bool>,
     alice_chosen: Option<bool>,
+    /// Громкость, с которой колонки играли, когда повтор за Станцией выключили. Действует вместо
+    /// нетронутого ползунка «Громкость колонок», пока его не сдвинут.
+    held: Option<u8>,
 }
 
 impl State {
@@ -269,6 +276,13 @@ impl App {
         self.hurry.notify_one();
         if let Err(e) = saved {
             eprintln!("bt-speakers: {STATE}: {e}");
+        }
+    }
+
+    /// Запомнить или забыть громкость, с которой колонки остались после выключения повтора.
+    fn hold(&self, level: Option<u8>) {
+        if self.state().held != level {
+            self.remember(|s| s.held = level);
         }
     }
 
@@ -822,6 +836,8 @@ impl App {
         let mut done: Option<(Vec<(String, u32)>, u8)> = None;
         let mut applied: u64 = 0;
         let mut manual_links: Vec<(String, u32)> = Vec::new();
+        let (mut followed, mut manual_group) = (false, self.play().group);
+        let mut slider = self.settings.read().unwrap().volume;
         let mut shared = None;
         let mut hub: Option<std::process::Child> = None;
         let mut soloist = soloist::leaves_to_alice();
@@ -907,19 +923,32 @@ impl App {
                 *self.alice_failed.lock().unwrap() = moved.is_err();
                 shared = now;
             }
-            let settings = self.settings.read().unwrap().clone();
+            let mut settings = self.settings.read().unwrap().clone();
             let follow = settings.follow_volume;
             let generation = self.manual.load(Ordering::Relaxed);
+            let need_all = generation != applied;
+            let group = self.play().group;
+            let moved = std::mem::replace(&mut slider, settings.volume) != settings.volume;
             if !follow {
-                done = None;
+                let before = done.take().map(|(_, level)| level);
+                if moved || settings.volume != UNTOUCHED {
+                    self.hold(None);
+                } else if followed {
+                    // Играющие колонки не тронем, но после обрыва они начали бы с полной громкости.
+                    let level = if before.is_some() { before } else { volume::station().await };
+                    self.hold(level);
+                }
+                followed = false;
+                if let Some(level) = self.state().held {
+                    settings.volume = level;
+                }
                 if links.is_empty() {
+                    (applied, manual_group) = (generation, group);
                     manual_links.clear();
                     continue;
                 }
-                let new_links: Vec<_> =
-                    links.iter().filter(|l| !manual_links.contains(l)).cloned().collect();
-                let need_all = generation != applied;
-                if !need_all && new_links.is_empty() {
+                let new_links = links.iter().any(|l| !manual_links.contains(l));
+                if !need_all && !new_links && group == manual_group {
                     continue;
                 }
                 let titles: HashMap<String, String> = bt
@@ -929,18 +958,25 @@ impl App {
                     .into_iter()
                     .map(|d| (d.mac.clone(), d.title().to_owned()))
                     .collect();
-                let target = if need_all { links.clone() } else { new_links };
-                let levels = manual_levels(&settings, self.play().group, &target, &titles);
+                let mut levels = manual_levels(&settings, group, &links, &titles);
+                if !need_all {
+                    // Вошли в группу или вышли из неё: меняем только тех, кому теперь положен другой уровень.
+                    let old: Vec<_> = links.iter().filter(|l| manual_links.contains(l)).cloned().collect();
+                    let old = manual_levels(&settings, manual_group, &old, &titles);
+                    levels.retain(|mac, level| old.get(mac) != Some(level));
+                }
                 if let Err(e) = bt.set_volume_each(&levels).await {
                     eprintln!("bt-speakers: громкость: {e}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
-                applied = generation;
+                (applied, manual_group) = (generation, group);
                 manual_links = links;
                 continue;
             }
-            applied = generation;
+            followed = true;
+            self.hold(None);
+            (applied, manual_group) = (generation, group);
             manual_links = links.clone();
             if links.is_empty() {
                 done = None;
@@ -1004,8 +1040,14 @@ impl App {
 
     /// Перед удалением плагина: вернуть Станции её настройку, а колонкам полную громкость.
     async fn release(&self) {
-        self.remember(|s| (s.group, s.station) = (false, false));
-        self.settings.write().unwrap().alice_music = false;
+        {
+            // Повтор громкости ещё идёт: своя громкость колонки не должна лечь поверх полной.
+            let mut settings = self.settings.write().unwrap();
+            settings.alice_music = false;
+            settings.volume = UNTOUCHED;
+            settings.volumes.clear();
+        }
+        self.remember(|s| (s.group, s.station, s.held) = (false, false, None));
         self.remember(|s| s.alice = Some(false));
         alsa::disable_alice().await;
         let _ = std::fs::remove_file(alsa::ROUTE);

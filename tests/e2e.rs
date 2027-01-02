@@ -413,6 +413,15 @@ impl Lab {
         }
         panic!("громкость {:#x}, а нужно {percent}%", self.world.lock().unwrap()[index].volume);
     }
+    /// Колонка отключилась и вернулась: BlueALSA начинает с полной громкости.
+    async fn reconnect(&self, index: usize) {
+        self.world.lock().unwrap()[index].audio = false;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut world = self.world.lock().unwrap();
+        world[index].audio = true;
+        world[index].sequence += 1;
+        world[index].volume = FULL;
+    }
     fn target(&self) -> Value {
         serde_json::from_slice::<Value>(&std::fs::read(self.dir.join("state.json")).unwrap()).unwrap()["targets"][0].clone()
     }
@@ -1146,4 +1155,86 @@ async fn toggle_true_to_false_leaves_volume() {
         level30 << 8 | level30,
         "true->false не должно менять громкость"
     );
+}
+
+/// Повтор выключили на 30 %, ползунок не трогали: колонка держит 30 % и после обрыва.
+#[tokio::test]
+async fn volume_after_sync_off_survives_a_reconnect() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+    let set = async |settings: Value| {
+        lab.plugin.call("configure", settings, Duration::from_secs(5)).await.unwrap();
+    };
+    // Панель присылает всю форму, вместе с нетронутым ползунком.
+    set(json!({"follow_volume": false, "auto_connect": false, "volume": 100, "volumes": []})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    lab.sounds_at(0, 30).await;
+    lab.reconnect(0).await;
+    lab.sounds_at(0, 30).await;
+    // Громкость Станции на колонку больше не действует, и новая колонка начинает с того же уровня.
+    station_volume(&lab.dir, 80);
+    lab.reconnect(1).await;
+    lab.sounds_at(1, 30).await;
+
+    // Своя громкость одной колонки не трогает другую.
+    let row = json!([{"device": "SONY SRS-XB13", "volume": 60}]);
+    set(json!({"follow_volume": false, "auto_connect": false, "volume": 100, "volumes": row})).await;
+    lab.sounds_at(1, 60).await;
+    lab.sounds_at(0, 30).await;
+
+    // Ползунок сдвинули: дальше действует он, даже если его вернули на 100 %.
+    set(json!({"follow_volume": false, "auto_connect": false, "volume": 40, "volumes": row})).await;
+    lab.sounds_at(0, 40).await;
+    lab.sounds_at(1, 60).await;
+    set(json!({"follow_volume": false, "auto_connect": false, "volume": 100, "volumes": row})).await;
+    lab.sounds_at(0, 100).await;
+    lab.reconnect(0).await;
+    lab.sounds_at(0, 100).await;
+}
+
+/// Выбранная заранее ручная громкость важнее той, что была при выключении повтора.
+#[tokio::test]
+async fn a_chosen_volume_wins_after_a_reconnect() {
+    let lab = Lab::start(true).await;
+    let set = async |settings: Value| {
+        lab.plugin.call("configure", settings, Duration::from_secs(5)).await.unwrap();
+    };
+    set(json!({"follow_volume": true, "auto_connect": false, "volume": 45})).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+    set(json!({"follow_volume": false, "auto_connect": false, "volume": 45})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    lab.sounds_at(0, 30).await;
+    lab.reconnect(0).await;
+    lab.sounds_at(0, 45).await;
+}
+
+/// Своя громкость колонки возвращается сразу после выхода из группы, а в группе снова действует общая.
+#[tokio::test]
+async fn own_volume_returns_after_the_group() {
+    let lab = Lab::start(true).await;
+    if !may_mount() {
+        return;
+    }
+    assert_eq!(lab.command("режим группа колонок").await, "Включаю режим «Группа Bluetooth-колонок».");
+    lab.heard().await;
+    let set = json!({"follow_volume": false, "volume": 25, "volumes": [{"device": "JBL Flip 5", "volume": 60}]});
+    lab.plugin.call("configure", set, Duration::from_secs(5)).await.unwrap();
+    lab.sounds_at(0, 25).await;
+    lab.sounds_at(1, 25).await;
+
+    assert_eq!(lab.command("режим только одна колонка").await, "Включаю режим «Только Bluetooth-колонка».");
+    lab.heard().await;
+    assert_eq!(lab.playing(), [JBL]);
+    lab.sounds_at(0, 60).await;
+
+    assert_eq!(lab.command("режим группа колонок").await, "Включаю режим «Группа Bluetooth-колонок».");
+    lab.heard().await;
+    lab.sounds_at(0, 25).await;
+    lab.sounds_at(1, 25).await;
 }
