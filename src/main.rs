@@ -32,6 +32,8 @@ use tokio::{sync::oneshot, time::timeout};
 
 const STATE: &str = "state.json";
 const VOLUMES: &str = "volumes.json";
+/// Legacy PR4 name-based volume rows (device name -> volume), pending MAC resolution.
+const LEGACY_NAME_VOLUMES: &str = "volumes_legacy_names.json";
 const SCAN: Duration = Duration::from_secs(11);
 /// Панель ждёт ответа 21 секунду.
 const PANEL: Duration = Duration::from_secs(18);
@@ -154,6 +156,8 @@ struct App {
     version: AtomicU64,
     /// Последняя применённая громкость колонок (MAC -> percent). Источник истины для панели.
     volumes: Mutex<HashMap<String, u8>>,
+    /// Legacy PR4 name-based volume rows, ожидающие сопоставления с MAC по имени устройства.
+    legacy_name_volumes: Mutex<Vec<LegacyNameVolume>>,
     /// MAC -> (целевой уровень, тиков рассинхрона после panel.set).
     pending: Mutex<HashMap<String, (u8, u8)>>,
     /// Что-то поменялось, ждать очередной проверки не нужно.
@@ -223,6 +227,43 @@ fn save_volumes(volumes: &HashMap<String, u8>) -> std::io::Result<()> {
         }
     }
     save(VOLUMES, &Value::Object(map))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegacyNameVolume {
+    device: String,
+    volume: u8,
+}
+
+fn norm_name(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+fn load_legacy_name_volumes() -> Vec<LegacyNameVolume> {
+    let raw = std::fs::read(LEGACY_NAME_VOLUMES).unwrap_or_default();
+    let parsed: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let Some(arr) = parsed.as_array() else { return Vec::new() };
+    arr.iter()
+        .filter_map(|row| {
+            let device = row["device"].as_str().unwrap_or("").trim().to_owned();
+            if device.is_empty() || bt::clean_mac(&device).is_some() {
+                return None;
+            }
+            let volume = row["volume"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as u8;
+            Some(LegacyNameVolume { device, volume })
+        })
+        .collect()
+}
+
+fn save_legacy_name_volumes(rows: &[LegacyNameVolume]) -> std::io::Result<()> {
+    let arr: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({"device": r.device, "volume": r.volume}))
+        .collect();
+    save(LEGACY_NAME_VOLUMES, &Value::Array(arr))
 }
 
 fn mask_mac(mac: &str) -> String {
@@ -959,19 +1000,51 @@ impl App {
             let Ok(snap) = bt.snapshot().await else { continue };
             let mut changed = false;
             let mut retry: HashSet<String> = HashSet::new();
+
+            // Одноразовое сопоставление legacy PR4 name-based строк (без MAC) с именами устройств.
+            let mut name_matched: HashMap<String, u8> = HashMap::new();
+            if !self.legacy_name_volumes.lock().unwrap().is_empty() {
+                if let Ok(devices) = bt.devices().await {
+                    let pairs: Vec<(String, String)> =
+                        devices.into_iter().map(|d| (d.mac.clone(), d.name.clone())).collect();
+                    let mut pending_names = self.legacy_name_volumes.lock().unwrap();
+                    let volumes_guard = self.volumes.lock().unwrap();
+                    let (pending_changed, matched) =
+                        resolve_legacy_name_rows(&mut pending_names, &volumes_guard, &pairs);
+                    drop(volumes_guard);
+                    if pending_changed {
+                        let snap_names = pending_names.clone();
+                        drop(pending_names);
+                        if let Err(e) = save_legacy_name_volumes(&snap_names) {
+                            eprintln!("bt-speakers: {LEGACY_NAME_VOLUMES}: {e}");
+                        }
+                    } else {
+                        drop(pending_names);
+                    }
+                    for (mac, level) in matched {
+                        name_matched.insert(mac, level);
+                    }
+                }
+            }
+
             for link in &links {
                 let Some(info) = snap.iter().find(|p| p.mac == link.0) else { continue };
                 let is_new = first_tick || !known.contains(link);
 
                 if is_new {
                     let mut saved = self.volumes.lock().unwrap().get(&link.0).copied();
-                    if saved.is_none()
-                        && let Some(held) = self.state().held
-                    {
-                        // Своего уровня ещё нет: начинаем с громкости, которая была при выключении повтора.
-                        self.volumes.lock().unwrap().insert(link.0.clone(), held);
-                        changed = true;
-                        saved = Some(held);
+                    if saved.is_none() {
+                        if let Some(level) = name_matched.get(&link.0).copied() {
+                            // Legacy PR4 name-based row (одноразово сопоставлено по имени).
+                            self.volumes.lock().unwrap().insert(link.0.clone(), level);
+                            changed = true;
+                            saved = Some(level);
+                        } else if let Some(held) = self.state().held {
+                            // Своего уровня ещё нет: начинаем с громкости, которая была при выключении повтора.
+                            self.volumes.lock().unwrap().insert(link.0.clone(), held);
+                            changed = true;
+                            saved = Some(held);
+                        }
                     }
                     if let Some(saved) = saved {
                         if info.percent != saved {
@@ -998,30 +1071,72 @@ impl App {
                     }
                 } else {
                     // Существующая колонка: внешние кнопки меняют фактическую громкость.
-                    let mut pending = self.pending.lock().unwrap();
-                    if let Some((target, seen)) = pending.get(&link.0).copied() {
-                        if info.percent == target {
-                            pending.remove(&link.0);
-                            // volumes уже содержит target (set_control/restore записал его)
-                        } else if seen < 3 {
-                            // Первые тики после set: snapshot мог быть взят до apply — игнорируем.
-                            pending.insert(link.0.clone(), (target, seen + 1));
-                        } else {
+                    enum P { Done, Wait, Mismatch, None }
+                    let pstate = {
+                        let mut pending = self.pending.lock().unwrap();
+                        match pending.get(&link.0).copied() {
+                            Some((target, _)) if info.percent == target => {
+                                pending.remove(&link.0);
+                                P::Done
+                            }
+                            Some((target, seen)) if seen < 3 => {
+                                pending.insert(link.0.clone(), (target, seen + 1));
+                                P::Wait
+                            }
+                            Some(_) => {
+                                pending.remove(&link.0);
+                                P::Mismatch
+                            }
+                            Option::None => P::None,
+                        }
+                    };
+                    match pstate {
+                        P::Done | P::Wait => {
+                            // Done: volumes уже содержит target. Wait: игнорируем stale snapshot.
+                        }
+                        P::Mismatch => {
                             // Повторный рассинхрон — считаем внешним изменением.
-                            pending.remove(&link.0);
-                            drop(pending);
                             let prev = self.volumes.lock().unwrap().get(&link.0).copied();
                             if prev != Some(info.percent) {
                                 self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
                                 changed = true;
                             }
                         }
-                    } else {
-                        drop(pending);
-                        let prev = self.volumes.lock().unwrap().get(&link.0).copied();
-                        if prev != Some(info.percent) {
-                            self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
-                            changed = true;
+                        P::None => {
+                            let prev = self.volumes.lock().unwrap().get(&link.0).copied();
+                            if prev.is_none() {
+                                let seed = name_matched
+                                    .get(&link.0)
+                                    .copied()
+                                    .or_else(|| self.state().held);
+                                if let Some(level) = seed {
+                                    // Миграция/дефолт без per-MAC: применяем к уже подключённой колонке.
+                                    self.volumes.lock().unwrap().insert(link.0.clone(), level);
+                                    changed = true;
+                                    if info.percent != level {
+                                        {
+                                            let mut pending = self.pending.lock().unwrap();
+                                            pending.insert(link.0.clone(), (level, 0));
+                                        }
+                                        let mut one = HashMap::new();
+                                        one.insert(link.0.clone(), level);
+                                        if let Err(e) = bt.set_volume_each(&one).await {
+                                            eprintln!("bt-speakers: громкость: {e}");
+                                            let mut pending = self.pending.lock().unwrap();
+                                            if pending.get(&link.0).map(|(t, _)| *t) == Some(level) {
+                                                pending.remove(&link.0);
+                                            }
+                                            retry.insert(link.0.clone());
+                                        }
+                                    }
+                                } else {
+                                    self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
+                                    changed = true;
+                                }
+                            } else if prev != Some(info.percent) {
+                                self.volumes.lock().unwrap().insert(link.0.clone(), info.percent);
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -1124,12 +1239,12 @@ fn legacy_volume(raw: &Map<String, Value>) -> Option<u8> {
     raw.get("volume").and_then(Value::as_f64).map(|v| v.clamp(0.0, 100.0) as u8)
 }
 
-/// Возвращает (новый held, изменились ли volumes).
+/// Возвращает (новый held, изменились ли volumes, pending name-rows для name-based legacy).
 fn migrate_legacy_values(
     raw: &Map<String, Value>,
     held: Option<u8>,
     volumes: &mut HashMap<String, u8>,
-) -> (Option<u8>, bool) {
+) -> (Option<u8>, bool, Vec<LegacyNameVolume>) {
     // 100 — значение по умолчанию/«не трогали» (UNTOUCHED в main 1.2.1): не навязываем.
     let new_held = if held.is_none() {
         legacy_volume(raw).filter(|v| *v != 100)
@@ -1137,14 +1252,66 @@ fn migrate_legacy_values(
         None
     };
     let mut changed = false;
+    let mut name_rows = Vec::new();
     for (device, level) in legacy_volume_rows(raw) {
-        let Some(mac) = bt::clean_mac(&device) else { continue };
-        if !volumes.contains_key(&mac) {
-            volumes.insert(mac, level);
-            changed = true;
+        if let Some(mac) = bt::clean_mac(&device) {
+            if !volumes.contains_key(&mac) {
+                volumes.insert(mac, level);
+                changed = true;
+            }
+        } else {
+            // Имя без MAC: отложим до появления устройства с совпадающим именем.
+            name_rows.push(LegacyNameVolume { device, volume: level });
         }
     }
-    (new_held, changed)
+    (new_held, changed, name_rows)
+}
+
+/// Добавить name-based legacy строки в pending без дублей (по нормализованному имени).
+fn merge_legacy_name_rows(pending: &mut Vec<LegacyNameVolume>, rows: Vec<LegacyNameVolume>) -> bool {
+    let mut changed = false;
+    for row in rows {
+        let key = norm_name(&row.device);
+        if key.is_empty() {
+            continue;
+        }
+        if pending.iter().any(|p| norm_name(&p.device) == key) {
+            continue;
+        }
+        pending.push(row);
+        changed = true;
+    }
+    changed
+}
+
+/// Сопоставить pending name-based legacy строки с известными устройствами (без клоббера per-MAC).
+/// Возвращает (изменился ли pending, совпадения (MAC, level) для MAC без per-MAC значения).
+fn resolve_legacy_name_rows(
+    pending: &mut Vec<LegacyNameVolume>,
+    volumes: &HashMap<String, u8>,
+    devices: &[(String, String)],
+) -> (bool, Vec<(String, u8)>) {
+    let mut changed = false;
+    let mut apply = Vec::new();
+    let mut i = 0;
+    while i < pending.len() {
+        let key = norm_name(&pending[i].device);
+        let matched = devices.iter().find(|(_, name)| {
+            let n = norm_name(name);
+            !n.is_empty() && n == key
+        });
+        if let Some((mac, _)) = matched {
+            let row = pending.remove(i);
+            changed = true;
+            if !volumes.contains_key(mac) {
+                apply.push((mac.clone(), row.volume));
+            }
+            // если per-MAC уже есть — строка просто удаляется (не клобберим)
+            continue;
+        }
+        i += 1;
+    }
+    (changed, apply)
 }
 
 impl App {
@@ -1155,7 +1322,7 @@ impl App {
     fn migrate_legacy_settings(&self, raw: &Map<String, Value>) {
         let held = self.state().held;
         let mut volumes = self.volumes.lock().unwrap();
-        let (new_held, changed) = migrate_legacy_values(raw, held, &mut volumes);
+        let (new_held, changed, name_rows) = migrate_legacy_values(raw, held, &mut volumes);
         let snapshot = if changed { Some(volumes.clone()) } else { None };
         drop(volumes);
         if let Some(snapshot) = snapshot {
@@ -1163,6 +1330,18 @@ impl App {
                 eprintln!("bt-speakers: {VOLUMES}: {e}");
             }
         }
+
+        if !name_rows.is_empty() {
+            let mut pending = self.legacy_name_volumes.lock().unwrap();
+            if merge_legacy_name_rows(&mut pending, name_rows) {
+                let snap = pending.clone();
+                drop(pending);
+                if let Err(e) = save_legacy_name_volumes(&snap) {
+                    eprintln!("bt-speakers: {LEGACY_NAME_VOLUMES}: {e}");
+                }
+            }
+        }
+
         if let Some(level) = new_held {
             self.remember(|s| {
                 if s.held.is_none() {
@@ -1403,6 +1582,7 @@ async fn serve() -> std::io::Result<()> {
             alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
             volumes: Mutex::new(load_volumes()),
+            legacy_name_volumes: Mutex::new(load_legacy_name_volumes()),
             pending: Mutex::default(),
             hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
@@ -1520,18 +1700,20 @@ mod tests {
             ]
         });
         let mut volumes = HashMap::from([("AA:BB:CC:DD:EE:01".to_owned(), 77u8)]);
-        let (new_held, changed) = migrate_legacy_values(raw.as_object().unwrap(), None, &mut volumes);
+        let (new_held, changed, name_rows) = migrate_legacy_values(raw.as_object().unwrap(), None, &mut volumes);
         assert_eq!(new_held, Some(35));
         assert!(changed);
         assert_eq!(volumes.get("AA:BB:CC:DD:EE:01"), Some(&77)); // не затёрли
         assert_eq!(volumes.get("BB:CC:DD:EE:FF:00"), Some(&20)); // мигрировали MAC
-        assert!(!volumes.contains_key("Кухня")); // имя без MAC не маппим
+        assert!(!volumes.contains_key("Кухня")); // имя без MAC не маппим сразу
+        assert_eq!(name_rows, vec![LegacyNameVolume { device: "Кухня".to_owned(), volume: 10 }]);
 
         // Повторная миграция не затирает уже заданные значения.
         let raw2 = json!({"volume": 90, "volumes": [{"device": "BB:CC:DD:EE:FF:00", "volume": 90}]});
-        let (new_held2, changed2) = migrate_legacy_values(raw2.as_object().unwrap(), Some(35), &mut volumes);
+        let (new_held2, changed2, name_rows2) = migrate_legacy_values(raw2.as_object().unwrap(), Some(35), &mut volumes);
         assert_eq!(new_held2, None);
         assert!(!changed2);
+        assert!(name_rows2.is_empty()); // MAC уже есть, name-rows нет
         assert_eq!(volumes.get("BB:CC:DD:EE:FF:00"), Some(&20));
     }
 
@@ -1539,8 +1721,51 @@ mod tests {
     fn migrate_legacy_untouched_volume_100_does_not_force_held() {
         let raw = json!({"volume": 100});
         let mut volumes = HashMap::new();
-        let (new_held, changed) = migrate_legacy_values(raw.as_object().unwrap(), None, &mut volumes);
+        let (new_held, changed, name_rows) = migrate_legacy_values(raw.as_object().unwrap(), None, &mut volumes);
         assert_eq!(new_held, None);
         assert!(!changed);
+        assert!(name_rows.is_empty());
+    }
+
+    #[test]
+    fn legacy_name_rows_resolve_case_insensitive_and_no_clobber() {
+        let mut pending = vec![
+            LegacyNameVolume { device: "  Кухня  ".to_owned(), volume: 25 },
+            LegacyNameVolume { device: "Спальня".to_owned(), volume: 40 },
+        ];
+        let volumes = HashMap::from([("AA:BB:CC:DD:EE:02".to_owned(), 77u8)]); // уже есть per-MAC
+        let devices = vec![
+            ("AA:BB:CC:DD:EE:01".to_owned(), "Кухня".to_owned()),
+            ("AA:BB:CC:DD:EE:02".to_owned(), "Спальня".to_owned()),
+            ("AA:BB:CC:DD:EE:03".to_owned(), "Гостиная".to_owned()),
+        ];
+        let (pending_changed, matched) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
+        assert!(pending_changed);
+        // Кухня -> EE:01 (нет per-MAC) => матч; Спальня -> EE:02 (есть per-MAC) => удалить pending, но не применять.
+        assert_eq!(matched, vec![("AA:BB:CC:DD:EE:01".to_owned(), 25)]);
+        assert!(pending.is_empty());
+        // volumes не менялся этой функцией (применение делает вызывающий)
+        assert_eq!(volumes.get("AA:BB:CC:DD:EE:02"), Some(&77));
+
+        // повторно — нечего матчить
+        let (pending_changed2, matched2) = resolve_legacy_name_rows(&mut pending, &volumes, &devices);
+        assert!(!pending_changed2);
+        assert!(matched2.is_empty());
+    }
+
+    #[test]
+    fn merge_legacy_name_rows_dedupes_by_normalized_name() {
+        let mut pending = vec![LegacyNameVolume { device: "Кухня".to_owned(), volume: 25 }];
+        let changed = merge_legacy_name_rows(
+            &mut pending,
+            vec![
+                LegacyNameVolume { device: " кухня ".to_owned(), volume: 90 },
+                LegacyNameVolume { device: "Спальня".to_owned(), volume: 40 },
+            ],
+        );
+        assert!(changed);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].volume, 25); // не перезаписали
+        assert_eq!(pending[1].device, "Спальня");
     }
 }
