@@ -18,6 +18,10 @@ use names::{Phrase, Pick, Source, pick};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs::{OpenOptions, Permissions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -72,6 +76,7 @@ impl Play {
 }
 
 /// Строка таблицы «Свои названия» в настройках.
+#[derive(Clone)]
 struct Named {
     phrase: String,
     /// Имя в Bluetooth или MAC.
@@ -79,13 +84,23 @@ struct Named {
     delay: u64,
 }
 
-#[derive(Default)]
+/// Строка таблицы «Своя громкость колонки» в настройках.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VolumeRow {
+    /// Имя в Bluetooth или MAC.
+    device: String,
+    volume: u8,
+}
+
+#[derive(Clone, Default)]
 struct Settings {
     auto_connect: bool,
     follow_volume: bool,
     alice_music: bool,
     station_delay: u64,
     names: Vec<Named>,
+    volume: u8,
+    volumes: Vec<VolumeRow>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -116,6 +131,7 @@ impl State {
 impl Settings {
     fn read(raw: &Map<String, Value>) -> Self {
         let names = raw.get("names").and_then(Value::as_array).into_iter().flatten();
+        let volumes = raw.get("volumes").and_then(Value::as_array).into_iter().flatten();
         Self {
             auto_connect: raw.get("auto_connect").and_then(Value::as_bool).unwrap_or(true),
             follow_volume: raw.get("follow_volume").and_then(Value::as_bool).unwrap_or(true),
@@ -129,8 +145,48 @@ impl Settings {
                 })
                 .filter(|row| !row.device.is_empty())
                 .collect(),
+            volume: raw.get("volume").and_then(Value::as_f64).unwrap_or(100.0).clamp(0.0, 100.0) as u8,
+            volumes: volumes
+                .map(|row| VolumeRow {
+                    device: row["device"].as_str().unwrap_or("").trim().to_owned(),
+                    volume: row["volume"].as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as u8,
+                })
+                .filter(|row| !row.device.is_empty())
+                .collect(),
         }
     }
+
+    /// Настройки ручной громкости: только они меняют уровень колонок при выключенном следовании.
+    fn manual_changed(&self, next: &Settings) -> bool {
+        self.volume != next.volume || self.volumes != next.volumes
+    }
+}
+
+/// Нужно ли применить ручную громкость после configure: только при выключенном следовании
+/// и только когда ручные настройки реально изменились (toggle true->false без изменений — нет).
+fn manual_bump(cur: &Settings, next: &Settings) -> bool {
+    !next.follow_volume && cur.manual_changed(next)
+}
+
+/// Какую громкость поставить каждой колонке из `links`: в группе всем одна общая, иначе своя строка.
+fn manual_levels(
+    settings: &Settings,
+    group: bool,
+    links: &[(String, u32)],
+    titles: &HashMap<String, String>,
+) -> HashMap<String, u8> {
+    links
+        .iter()
+        .map(|(mac, _)| {
+            if group {
+                return (mac.clone(), settings.volume);
+            }
+            let title = titles.get(mac).map(String::as_str).unwrap_or("");
+            let same = |r: &VolumeRow| bt::clean_mac(&r.device).map_or(r.device == title, |m| m == *mac);
+            let level = settings.volumes.iter().find(|r| same(r)).map_or(settings.volume, |r| r.volume);
+            (mac.clone(), level)
+        })
+        .collect()
 }
 
 struct App {
@@ -143,6 +199,8 @@ struct App {
     alice_failed: Mutex<bool>,
     /// Растёт при каждой перемене настроек или режима: пора пересчитать, куда раздавать звук.
     version: AtomicU64,
+    /// Растёт, когда при выключенном следовании поменяли ручную громкость: её надо применить заново.
+    manual: AtomicU64,
     /// Что-то поменялось, ждать очередной проверки не нужно.
     hurry: tokio::sync::Notify,
     busy: Arc<tokio::sync::Mutex<()>>,
@@ -156,11 +214,27 @@ fn wakes_at() -> u64 {
     tee::unix_ms() + tee::SETTLE.as_millis() as u64
 }
 
+/// Записать целиком и только владельцу: читатель не увидит половину файла.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+/// Каталог данных плагина виден только владельцу.
+fn secure_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(path, Permissions::from_mode(0o700))
+}
+
 /// Записать целиком: читатель не увидит половину файла.
 fn save(path: &str, value: &Value) -> std::io::Result<()> {
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, value.to_string())?;
-    std::fs::rename(tmp, path)
+    write_private(Path::new(path), value.to_string().as_bytes())
 }
 
 /// Колонки для выбора в карточке плагина.
@@ -746,6 +820,8 @@ impl App {
     async fn follow(self: Arc<Self>) {
         let mut link: Option<Bt> = None;
         let mut done: Option<(Vec<(String, u32)>, u8)> = None;
+        let mut applied: u64 = 0;
+        let mut manual_links: Vec<(String, u32)> = Vec::new();
         let mut shared = None;
         let mut hub: Option<std::process::Child> = None;
         let mut soloist = soloist::leaves_to_alice();
@@ -831,13 +907,46 @@ impl App {
                 *self.alice_failed.lock().unwrap() = moved.is_err();
                 shared = now;
             }
+            let settings = self.settings.read().unwrap().clone();
+            let follow = settings.follow_volume;
+            let generation = self.manual.load(Ordering::Relaxed);
+            if !follow {
+                done = None;
+                if links.is_empty() {
+                    manual_links.clear();
+                    continue;
+                }
+                let new_links: Vec<_> =
+                    links.iter().filter(|l| !manual_links.contains(l)).cloned().collect();
+                let need_all = generation != applied;
+                if !need_all && new_links.is_empty() {
+                    continue;
+                }
+                let titles: HashMap<String, String> = bt
+                    .devices()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.mac.clone(), d.title().to_owned()))
+                    .collect();
+                let target = if need_all { links.clone() } else { new_links };
+                let levels = manual_levels(&settings, self.play().group, &target, &titles);
+                if let Err(e) = bt.set_volume_each(&levels).await {
+                    eprintln!("bt-speakers: громкость: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                applied = generation;
+                manual_links = links;
+                continue;
+            }
+            applied = generation;
+            manual_links = links.clone();
             if links.is_empty() {
                 done = None;
                 continue;
             }
-            // Повтор выключен: возвращаем полную громкость, иначе колонка осталась бы тихой.
-            let follow = self.settings.read().unwrap().follow_volume;
-            let Some(level) = (if follow { volume::station().await } else { Some(100) }) else { continue };
+            let Some(level) = volume::station().await else { continue };
             let now = Some((links, level));
             if now == done {
                 continue;
@@ -953,7 +1062,15 @@ impl Plugin for Speakers {
     }
 
     fn configure(&self, settings: Map<String, Value>) {
-        *self.0.settings.write().unwrap() = Settings::read(&settings);
+        let next = Settings::read(&settings);
+        let bump = {
+            let cur = self.0.settings.read().unwrap();
+            manual_bump(&cur, &next)
+        };
+        *self.0.settings.write().unwrap() = next;
+        if bump {
+            self.0.manual.fetch_add(1, Ordering::Relaxed);
+        }
         self.0.version.fetch_add(1, Ordering::Relaxed);
         self.0.choose_alice();
         self.0.choose_mode(&settings);
@@ -996,6 +1113,7 @@ fn main() -> std::io::Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn serve() -> std::io::Result<()> {
+    let _ = secure_dir(Path::new("."));
     process::serve_rpc(|init, host| {
         let app = Arc::new(App {
             host,
@@ -1004,6 +1122,7 @@ async fn serve() -> std::io::Result<()> {
             waking: Mutex::default(),
             alice_failed: Mutex::default(),
             version: AtomicU64::new(0),
+            manual: AtomicU64::new(0),
             hurry: tokio::sync::Notify::new(),
             busy: Arc::default(),
             background: AtomicBool::default(),
@@ -1017,4 +1136,136 @@ async fn serve() -> std::io::Result<()> {
         Ok(Box::new(Speakers(app)))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bt-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settings(value: Value) -> Settings {
+        Settings::read(value.as_object().unwrap())
+    }
+
+    #[test]
+    fn write_private_sets_0600_and_replaces_atomically() {
+        let dir = scratch("private");
+        let path = dir.join("state.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dir.join("state.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secure_dir_sets_0700() {
+        let dir = scratch("dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_dir(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_parse_volume_and_rows() {
+        assert_eq!(settings(json!({"volume": 150})).volume, 100);
+        assert_eq!(settings(json!({})).volume, 100);
+        let parsed = settings(json!({
+            "volume": 40,
+            "volumes": [
+                {"device": " JBL ", "volume": 20},
+                {"device": " ", "volume": 5},
+                {"device": "AA:BB:CC:DD:EE:01", "volume": 999},
+            ],
+        }));
+        assert_eq!(
+            parsed.volumes,
+            vec![
+                VolumeRow { device: "JBL".to_owned(), volume: 20 },
+                VolumeRow { device: "AA:BB:CC:DD:EE:01".to_owned(), volume: 100 },
+            ],
+        );
+    }
+
+    #[test]
+    fn manual_changed_detects_only_volume_or_rows() {
+        let base = settings(json!({}));
+        assert!(!base.manual_changed(&settings(json!({"follow_volume": false}))));
+        assert!(!base.manual_changed(&settings(json!({
+            "names": [{"phrase": "кухня", "device": "JBL Flip 5", "delay": 50}],
+        }))));
+        assert!(base.manual_changed(&settings(json!({"volume": 50}))));
+        let rows = settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 20}]}));
+        assert!(base.manual_changed(&rows));
+        assert!(!rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 20}]}))));
+        assert!(rows.manual_changed(&settings(json!({"volumes": [{"device": "JBL Flip 5", "volume": 25}]}))));
+    }
+
+    #[test]
+    fn manual_bump_only_when_follow_off_and_manual_changed() {
+        let base = settings(json!({}));
+        let follow_off = settings(json!({"follow_volume": false}));
+        let follow_off_volume = settings(json!({"follow_volume": false, "volume": 40}));
+        let follow_off_rows = settings(json!({"follow_volume": false, "volumes": [{"device": "JBL Flip 5", "volume": 35}]}));
+        let follow_on_volume = settings(json!({"follow_volume": true, "volume": 40}));
+
+        // true→false без смены volume/volumes = false
+        assert!(!manual_bump(&base, &follow_off));
+        // true→false + смена volume = true
+        assert!(manual_bump(&base, &follow_off_volume));
+        // false→false + смена volumes = true
+        assert!(manual_bump(&follow_off, &follow_off_rows));
+        // false→true + смена volume = false
+        assert!(!manual_bump(&follow_off, &follow_on_volume));
+        // без смены = false
+        assert!(!manual_bump(&follow_off, &follow_off));
+    }
+
+    #[test]
+    fn manual_levels_group_uses_volume_and_ignores_rows() {
+        let jbl = "AA:BB:CC:DD:EE:01".to_owned();
+        let sony = "AA:BB:CC:DD:EE:02".to_owned();
+        let s = settings(json!({"volume": 40, "volumes": [{"device": "JBL", "volume": 20}]}));
+        let links = vec![(jbl.clone(), 1), (sony.clone(), 2)];
+        let titles = HashMap::from([(jbl.clone(), "JBL".to_owned()), (sony.clone(), "SONY".to_owned())]);
+        let levels = manual_levels(&s, true, &links, &titles);
+        assert_eq!(levels, HashMap::from([(jbl, 40), (sony, 40)]));
+    }
+
+    #[test]
+    fn manual_levels_single_matches_mac_then_title_then_volume() {
+        let jbl = "AA:BB:CC:DD:EE:01".to_owned();
+        let sony = "AA:BB:CC:DD:EE:02".to_owned();
+        let links = vec![(jbl.clone(), 1), (sony.clone(), 2)];
+        let titles = HashMap::from([
+            (jbl.clone(), "JBL Flip 5".to_owned()),
+            (sony.clone(), "SONY".to_owned()),
+        ]);
+        let by_mac = settings(json!({
+            "volume": 40,
+            "volumes": [{"device": "AA:BB:CC:DD:EE:01", "volume": 20}],
+        }));
+        assert_eq!(
+            manual_levels(&by_mac, false, &links, &titles),
+            HashMap::from([(jbl.clone(), 20), (sony.clone(), 40)]),
+        );
+        let by_title = settings(json!({
+            "volume": 40,
+            "volumes": [{"device": "JBL Flip 5", "volume": 25}],
+        }));
+        assert_eq!(
+            manual_levels(&by_title, false, &links, &titles),
+            HashMap::from([(jbl.clone(), 25), (sony.clone(), 40)]),
+        );
+    }
 }

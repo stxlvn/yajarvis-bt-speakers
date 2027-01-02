@@ -546,15 +546,26 @@ async fn works_like_on_the_station() {
     assert_eq!(lab.playing(), [GINZZU]);
 
     // Своё название из настроек.
-    let names = json!({"auto_connect": true, "follow_volume": false, "names": [{"phrase": "Кухня", "device": "aa-bb-cc-dd-ee-01"}]});
+    let names = json!({"auto_connect": true, "follow_volume": true, "names": [{"phrase": "Кухня", "device": "aa-bb-cc-dd-ee-01"}]});
     lab.plugin.call("configure", names.clone(), Duration::from_secs(5)).await.unwrap();
     assert_eq!(lab.command("переключись на колонку кухня").await, "Подключаю JBL Flip 5.");
     assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
-    // Повтор громкости выключили на ходу: колонка не остаётся тихой. Включили: снова как у Станции.
-    lab.sounds_at(0, 100).await;
-    let mut names = names;
-    names["follow_volume"] = json!(true);
-    lab.plugin.call("configure", names, Duration::from_secs(5)).await.unwrap();
+    // Повтор громкости выключили на ходу: громкость не меняется (не сбрасывается в 100%).
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+    let mut off = names.clone();
+    off["follow_volume"] = json!(false);
+    lab.plugin.call("configure", off, Duration::from_secs(5)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let level30 = (30u16 * 127 + 50) / 100;
+    assert_eq!(
+        lab.world.lock().unwrap()[0].volume,
+        level30 << 8 | level30,
+        "true->false не должно менять громкость"
+    );
+    let mut on = names;
+    on["follow_volume"] = json!(true);
+    lab.plugin.call("configure", on, Duration::from_secs(5)).await.unwrap();
     lab.sounds_at(0, 30).await;
 
     // Обрыв: колонка вернулась в сеть, плагин подключает её сам и молча.
@@ -958,4 +969,181 @@ async fn switches_between_alice_and_spotify() {
     assert_eq!(lab.command("отключи музыку алисы").await, "Музыку Яндекса на колонку больше не вывожу.");
     lab.alice_moved(false).await;
     assert!(!soloist.join("calls").exists(), "Soloist трогать не просили");
+}
+
+#[tokio::test]
+async fn manual_volume_applies_on_configure_only_when_changed() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+
+    // follow=false; configure volume=40 -> sounds_at(0,40)
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "volume": 40}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    lab.sounds_at(0, 40).await;
+
+    // configure names без изменения ручной громкости -> вручную 55%, 1.5 c -> осталось 55%
+    lab.plugin
+        .call(
+            "configure",
+            json!({"follow_volume": false, "volume": 40, "names": [{"phrase": "Кухня", "device": JBL}]}),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let level55 = (55u16 * 127 + 50) / 100;
+    lab.world.lock().unwrap()[0].volume = level55 << 8 | level55;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        lab.world.lock().unwrap()[0].volume,
+        level55 << 8 | level55,
+        "настройка без смены ручной громкости не должна пере-применять volume"
+    );
+
+    // configure volume=35 -> 35%
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "volume": 35}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    lab.sounds_at(0, 35).await;
+}
+
+#[tokio::test]
+async fn manual_volume_group_ignores_rows() {
+    let lab = Lab::start(true).await;
+    if !may_mount() {
+        return;
+    }
+    assert_eq!(lab.command("режим группа колонок").await, "Включаю режим «Группа Bluetooth-колонок».");
+    assert_eq!(
+        lab.heard().await,
+        "Режим «Группа Bluetooth-колонок». Звук идёт на колонки JBL Flip 5, SONY SRS-XB13."
+    );
+
+    // follow=false; volume=25, строка для JBL=60 -> в группе оба 25%
+    lab.plugin
+        .call(
+            "configure",
+            json!({
+                "follow_volume": false,
+                "volume": 25,
+                "volumes": [{"device": "JBL Flip 5", "volume": 60}]
+            }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    lab.sounds_at(0, 25).await;
+    lab.sounds_at(1, 25).await;
+
+    // volume=10 -> оба 10%
+    lab.plugin
+        .call(
+            "configure",
+            json!({
+                "follow_volume": false,
+                "volume": 10,
+                "volumes": [{"device": "JBL Flip 5", "volume": 60}]
+            }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    lab.sounds_at(0, 10).await;
+    lab.sounds_at(1, 10).await;
+}
+
+#[tokio::test]
+async fn manual_volume_connect_applies_saved_level() {
+    let lab = Lab::start(true).await;
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+
+    // отключить JBL (audio=false)
+    {
+        let mut world = lab.world.lock().unwrap();
+        world[0].audio = false;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // configure volumes=[{device:"JBL Flip 5",volume:35}]
+    lab.plugin
+        .call(
+            "configure",
+            json!({"follow_volume": false, "auto_connect": false, "volumes": [{"device": "JBL Flip 5", "volume": 35}]}),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    // вернуть audio=true -> sounds_at(0,35)
+    {
+        let mut world = lab.world.lock().unwrap();
+        let d = &mut world[0];
+        d.audio = true;
+        d.sequence += 1;
+        d.volume = FULL;
+    }
+    lab.sounds_at(0, 35).await;
+}
+
+#[tokio::test]
+async fn toggle_false_to_true_writes_station_level_even_if_same() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+
+    // Станция 30, follow=true -> 30%
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+
+    // follow=false
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // внешне world[0].volume=60%
+    let level60 = (60u16 * 127 + 50) / 100;
+    lab.world.lock().unwrap()[0].volume = level60 << 8 | level60;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(lab.world.lock().unwrap()[0].volume, level60 << 8 | level60);
+
+    // configure follow_volume=true -> sounds_at(0,30)
+    lab.plugin
+        .call("configure", json!({"follow_volume": true, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    lab.sounds_at(0, 30).await;
+}
+
+#[tokio::test]
+async fn toggle_true_to_false_leaves_volume() {
+    let lab = Lab::start(true).await;
+    assert_eq!(lab.command("подключи колонку jbl flip 5").await, "Подключаю JBL Flip 5.");
+    assert_eq!(lab.heard().await, "Звук идёт на колонку JBL Flip 5.");
+
+    // Станция 30, follow=true -> 30%
+    station_volume(&lab.dir, 30);
+    lab.sounds_at(0, 30).await;
+
+    // configure follow_volume=false -> 1.5 c, всё ещё 30% (не 100)
+    lab.plugin
+        .call("configure", json!({"follow_volume": false, "auto_connect": false}), Duration::from_secs(5))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let level30 = (30u16 * 127 + 50) / 100;
+    assert_eq!(
+        lab.world.lock().unwrap()[0].volume,
+        level30 << 8 | level30,
+        "true->false не должно менять громкость"
+    );
 }
